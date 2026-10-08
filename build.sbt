@@ -39,6 +39,11 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
         "org.typelevel" %% "cats-tagless-core" % "0.16.5",
         "org.typelevel" %% "scalac-compat-annotation" % "0.1.4",
         "org.typelevel" %% "scalac-compat-features" % "0.1.5",
+        "org.typelevel" %% "munit-cats-effect" % "2.2.1" % Test,
+        "org.scalameta" %% "munit-scalacheck" % "1.3.1" % Test,
+        "org.typelevel" %% "scalacheck-effect-munit" % "2.1.0" % Test,
+        "com.dimafeng" %% "testcontainers-scala-core" % "0.44.1" % Test,
+        "org.slf4j" % "slf4j-simple" % "1.7.36" % Test,
       ) ++ Seq(
         "org.typelevel" %% "cats-tagless-macros" % "0.16.5",
       ).filter(_ => scalaVersion.value.startsWith("2"))
@@ -60,4 +65,4 @@ lazy val `redis4cats-localcache` = project
       "-source:future",
     ).filter(_ => scalaVersion.value.startsWith("3")),
   )
-  .dependsOn(`redis4cats-transactional-updates`)
+  .dependsOn(`redis4cats-transactional-updates` % "compile->compile;test->test")
