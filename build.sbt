@@ -33,6 +33,7 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
     libraryDependencies ++= {
       Seq(
         "dev.profunktor" %% "redis4cats-effects" % "2.0.5",
+        "org.typelevel" %% "keypool" % "0.4.11",
         "org.tpolecat" %% "natchez-core" % "0.3.10",
         "io.circe" %% "circe-core" % "0.14.16",
         "io.circe" %% "circe-literal" % "0.14.16",

@@ -26,10 +26,11 @@ class RedisCompareAndSetSuite extends CompareAndSetSuite {
 
   override def munitFixtures: Seq[AnyFixture[?]] = List(redisClient)
 
-  private def redisCache(transactionalRetryPolicy: IO ~> IO): Resource[IO, RedisCache[IO, String, String]] =
+  /** A cache over its own connection pool, released with the resource. */
+  private def pooledRedisCache(transactionalRetryPolicy: IO ~> IO): Resource[IO, RedisCache[IO, String, String]] =
     IO(redisClient()).toResource
-      .flatMap(Redis[IO].fromClient(_, RedisCodec.Utf8))
-      .map(RedisCache(_, transactionalRetryPolicy))
+      .flatMap(Redis[IO].pooled(_, RedisCodec.Utf8))
+      .map(RedisCache.fromPool(_, transactionalRetryPolicy))
 
   /**
    * Caches here don't retry discarded transactions, so a losing racer fails
@@ -39,24 +40,21 @@ class RedisCompareAndSetSuite extends CompareAndSetSuite {
   override def freshStore: Resource[IO, CompareAndSetStore] =
     for {
       client <- IO(redisClient()).toResource
-      commands <- Redis[IO].fromClient(client, RedisCodec.Utf8)
-      _ <- commands.flushAll.toResource
+      observer <- Redis[IO].fromClient(client, RedisCodec.Utf8)
+      _ <- observer.flushAll.toResource
+      pooledCache <- pooledRedisCache(FunctionK.id[IO])
     } yield new CompareAndSetStore {
-      override val cache: RedisCache[IO, String, String] = RedisCache(commands, FunctionK.id[IO])
-      override def anotherClient: Resource[IO, RedisCache[IO, String, String]] = redisCache(FunctionK.id[IO])
-      override def remainingTtl(key: String): IO[Option[FiniteDuration]] = commands.pttl(key)
+      override val cache: RedisCache[IO, String, String] = pooledCache
+      override def remainingTtl(key: String): IO[Option[FiniteDuration]] = observer.pttl(key)
     }
 
   test(s"with a retry-on-discard policy, every losing updateExisting observes the winner's value, in each of $Rounds rounds") {
     (1 to Rounds).toList.traverse_ { round =>
-      freshStore.use { store =>
-        val retryingClient = redisCache(retryingOnTransactionDiscarded(maxAttempts = Contenders))
+      (freshStore, pooledRedisCache(retryingOnTransactionDiscarded(maxAttempts = Contenders))).tupled.use { case (store, retryingCache) =>
         for {
           _ <- store.cache.set(ContendedKey, "original", SetArgs(None, None))
-          results <- List.fill(Contenders)(retryingClient).sequence.use {
-            raceThrough(_) { (cache, contender) =>
-              cache.updateExisting(ContendedKey, "original")(s"contender-$contender", 1.minute)
-            }
+          results <- race(Contenders) { contender =>
+            retryingCache.updateExisting(ContendedKey, "original")(s"contender-$contender", 1.minute)
           }
         } yield {
           val winner = assertExactlyOneWinner(round, results)
@@ -64,34 +62,6 @@ class RedisCompareAndSetSuite extends CompareAndSetSuite {
           val expectedRejection: Throwable =
             RedisCache.UpdateOrDeleteExistingRedisValueException(ContendedKey, "original", s"contender-$winner".some)
           losersErrors.foreach(assertEquals(_, expectedRejection, clue(round)))
-        }
-      }
-    }
-  }
-
-  /*
-   * Known failure: RedisCache.apply takes a single RedisCommands, and WATCH,
-   * GET, MULTI, SET, EXEC, and UNWATCH are all issued on that one connection.
-   * Concurrent compare-and-sets through one connection interleave on it:
-   * Redis replies "ERR MULTI calls can not be nested", one caller's EXEC
-   * clears another caller's WATCH, and one caller's queued SET runs inside
-   * another's transaction. Observed outcomes: the key is overwritten while
-   * every caller reports failure, or the race hangs uncancelably (this test
-   * then fails by timing out). Neither RedisCache nor its Scaladoc says a
-   * connection must not be shared between concurrent callers.
-   */
-  test(s"exactly one of $Contenders concurrent updateExisting calls through one shared connection wins".fail) {
-    (1 to Rounds).toList.traverse_ { round =>
-      freshStore.use { store =>
-        for {
-          _ <- store.cache.set(ContendedKey, "original", SetArgs(None, None))
-          results <- raceThrough(List.fill(Contenders)(store.cache)) { (cache, contender) =>
-            cache.updateExisting(ContendedKey, "original")(s"contender-$contender", 1.minute)
-          }
-          stored <- store.cache.get(ContendedKey)
-        } yield {
-          val winner = assertExactlyOneWinner(round, results)
-          assertEquals(stored, s"contender-$winner".some, clue(round))
         }
       }
     }

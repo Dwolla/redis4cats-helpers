@@ -26,7 +26,7 @@ import scala.math.Ordered.orderingToOrdered
 
 /**
  * A trait representing a local cache pool that provides access to the current cache state
- * and a resource pool of cache instances.
+ * and a cache backed by a pool of instances, each modeling one Redis connection.
  *
  * @tparam F The effect type used for computations, typically implementing a type class like Monad or Applicative.
  * @tparam K The type of keys used in the cache.
@@ -34,7 +34,13 @@ import scala.math.Ordered.orderingToOrdered
  */
 trait LocalCachePool[F[_], K, V] {
   def cacheState: F[CacheState[K, V]]
-  def pool: KeyPool[F, Unit, RedisCache[F, K, V]]
+
+  /**
+   * A cache that borrows an instance from the pool for each operation and
+   * returns it when the operation completes, as [[RedisCache.fromPool]] does
+   * with Redis connections. Safe to share between concurrent callers.
+   */
+  def cache: RedisCache[F, K, V]
 }
 
 /**
@@ -359,7 +365,8 @@ object LocalCache {
           .map { (redisCachePool: KeyPool[F, Unit, RedisCache[F, K, V]]) =>
             new LocalCachePool[F, K, V] {
               override def cacheState: F[CacheState[K, V]] = cacheStateCell.get
-              override def pool: KeyPool[F, Unit, RedisCache[F, K, V]] = redisCachePool
+              override val cache: RedisCache[F, K, V] =
+                new RedisCache.ConnectionPerOperation(redisCachePool.take(()).map(_.value))
             }
           }
       }

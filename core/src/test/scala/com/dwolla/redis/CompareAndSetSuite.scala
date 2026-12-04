@@ -300,8 +300,8 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
       withFreshStore { store =>
         for {
           _ <- store.cache.set(ContendedKey, "original", SetArgs(None, None))
-          results <- race(store, Contenders) { (cache, contender) =>
-            cache.updateExisting(ContendedKey, "original")(s"contender-$contender", 1.minute)
+          results <- race(Contenders) { contender =>
+            store.cache.updateExisting(ContendedKey, "original")(s"contender-$contender", 1.minute)
           }
           stored <- store.cache.get(ContendedKey)
         } yield {
@@ -317,8 +317,8 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
       withFreshStore { store =>
         for {
           _ <- store.cache.set(ContendedKey, "original", SetArgs(None, None))
-          results <- race(store, Contenders) { (cache, _) =>
-            cache.deleteExisting(ContendedKey, "original")
+          results <- race(Contenders) { _ =>
+            store.cache.deleteExisting(ContendedKey, "original")
           }
           stored <- store.cache.get(ContendedKey)
         } yield {
@@ -334,9 +334,9 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
       withFreshStore { store =>
         for {
           _ <- store.cache.set(ContendedKey, "original", SetArgs(None, None))
-          results <- race(store, Contenders) { (cache, contender) =>
-            if (isUpdater(contender)) cache.updateExisting(ContendedKey, "original")(s"contender-$contender", 1.minute)
-            else cache.deleteExisting(ContendedKey, "original")
+          results <- race(Contenders) { contender =>
+            if (isUpdater(contender)) store.cache.updateExisting(ContendedKey, "original")(s"contender-$contender", 1.minute)
+            else store.cache.deleteExisting(ContendedKey, "original")
           }
           stored <- store.cache.get(ContendedKey)
         } yield {
@@ -351,26 +351,16 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
   private def isUpdater(contender: Int): Boolean = contender % 2 == 0
 
   /**
-   * Runs `operation` once per contender, each through its own client of the
-   * store, with all contenders released together by a latch.
+   * Runs `operation` once per contender, each in its own fiber, with all
+   * contenders released together by a latch.
    *
    * @return each contender's index paired with its outcome
    */
-  protected def race(store: CompareAndSetStore, contenders: Int)
-                    (operation: (RedisCache[IO, String, String], Int) => IO[Unit]): IO[List[(Int, Either[Throwable, Unit])]] =
-    List.fill(contenders)(store.anotherClient).sequence.use { clients =>
-      raceThrough(clients)(operation)
-    }
-
-  /**
-   * Like [[race]], but through the given clients, which may be the same
-   * client repeated.
-   */
-  protected def raceThrough(clients: List[RedisCache[IO, String, String]])
-                           (operation: (RedisCache[IO, String, String], Int) => IO[Unit]): IO[List[(Int, Either[Throwable, Unit])]] =
-    CountDownLatch[IO](clients.size).flatMap { startingLine =>
-      clients.zipWithIndex.parTraverse { case (client, contender) =>
-        (startingLine.release >> startingLine.await >> operation(client, contender).attempt).tupleLeft(contender)
+  protected def race(contenders: Int)
+                    (operation: Int => IO[Unit]): IO[List[(Int, Either[Throwable, Unit])]] =
+    CountDownLatch[IO](contenders).flatMap { startingLine =>
+      (0 until contenders).toList.parTraverse { contender =>
+        (startingLine.release >> startingLine.await >> operation(contender).attempt).tupleLeft(contender)
       }
     }
 

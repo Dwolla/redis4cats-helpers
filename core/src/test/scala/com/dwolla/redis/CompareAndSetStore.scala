@@ -1,6 +1,6 @@
 package com.dwolla.redis
 
-import cats.effect.*
+import cats.effect.IO
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -11,15 +11,12 @@ import scala.concurrent.duration.FiniteDuration
  */
 trait CompareAndSetStore {
 
-  /** The cache whose `updateExisting` and `deleteExisting` are under test. */
-  def cache: RedisCache[IO, String, String]
-
   /**
-   * Another, independent client of the same underlying store. For Redis this
-   * is a separate connection, which is how concurrent writers in different
-   * processes would reach the same keys.
+   * The cache whose `updateExisting` and `deleteExisting` are under test.
+   * Concurrent callers all share it, as the fibers of an application share
+   * one cache.
    */
-  def anotherClient: Resource[IO, RedisCache[IO, String, String]]
+  def cache: RedisCache[IO, String, String]
 
   /**
    * The time `key` has left to live, or `None` when the key is missing or has

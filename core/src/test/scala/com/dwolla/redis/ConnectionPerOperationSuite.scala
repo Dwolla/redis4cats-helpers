@@ -1,0 +1,111 @@
+package com.dwolla.redis
+
+import cats.*
+import cats.arrow.FunctionK
+import cats.effect.*
+import cats.effect.std.Random
+import cats.syntax.all.*
+import dev.profunktor.redis4cats.Redis
+import dev.profunktor.redis4cats.data.RedisCodec
+import dev.profunktor.redis4cats.effect.Log.NoOp.*
+import dev.profunktor.redis4cats.effects.SetArgs
+import munit.{AnyFixture, CatsEffectSuite}
+
+import scala.concurrent.duration.*
+
+/**
+ * How [[RedisCache]] uses its connections, against a real Redis 7 in a
+ * container: each operation borrows one connection for exactly as long as it
+ * runs, so nothing is held between operations.
+ */
+class ConnectionPerOperationSuite extends CatsEffectSuite {
+  import ConnectionPerOperationSuite.*
+
+  private implicit val noopTrace: natchez.Trace[IO] = natchez.Trace.Implicits.noop
+
+  private val redisClient = ResourceSuiteLocalFixture("redis-client", RedisCompareAndSetSuite.redisContainerClient)
+
+  override def munitFixtures: Seq[AnyFixture[?]] = List(redisClient)
+
+  /** Real Redis connections, each opened and counted when borrowed. */
+  private def countedConnections(counts: Ref[IO, ConnectionCounts]): Resource[IO, RedisCache.Commands[IO, String, String]] =
+    Resource.make(counts.update(_.opened))(_ => counts.update(_.closed)) >>
+      IO(redisClient()).toResource.flatMap(Redis[IO].fromClient(_, RedisCodec.Utf8))
+
+  /** One of each operation, all succeeding except a compare-and-set whose expectation doesn't match. */
+  private def everyOperation(cache: RedisCache[IO, String, String], key: String): List[IO[Unit]] =
+    List(
+      cache.set(key, "original", SetArgs(None, None)).void,
+      cache.get(key).void,
+      cache.updateExisting(key, "original")("updated", 1.minute),
+      cache.updateExisting(key, "original")("rejected", 1.minute).attempt.void,
+      cache.deleteExisting(key, "updated"),
+      cache.del(key).void,
+    )
+
+  test("no connection is open between operations") {
+    for {
+      counts <- Ref[IO].of(ConnectionCounts.none)
+      cache = RedisCache(countedConnections(counts), FunctionK.id[IO])
+      openAfterEach <- everyOperation(cache, "no-connection-between-operations").traverse(_ >> counts.get.map(_.open))
+    } yield assertEquals(openAfterEach, List.fill(openAfterEach.size)(0))
+  }
+
+  test("each operation borrows exactly one connection") {
+    for {
+      counts <- Ref[IO].of(ConnectionCounts.none)
+      operations = everyOperation(RedisCache(countedConnections(counts), FunctionK.id[IO]), "one-connection-per-operation")
+      _ <- operations.sequence_
+      acquired <- counts.get.map(_.acquired)
+    } yield assertEquals(acquired, operations.size)
+  }
+
+  test("a compare-and-set keeps one connection across its retries") {
+    val runsEveryAttemptTwice: IO ~> IO = new (IO ~> IO) {
+      override def apply[A](fa: IO[A]): IO[A] = fa.attempt >> fa
+    }
+    val key = "one-connection-across-retries"
+    for {
+      counts <- Ref[IO].of(ConnectionCounts.none)
+      cache = RedisCache(countedConnections(counts), runsEveryAttemptTwice)
+      _ <- cache.set(key, "original", SetArgs(None, None))
+      _ <- cache.updateExisting(key, "original")("original", 1.minute)
+      _ <- cache.deleteExisting(key, "original").attempt
+      acquired <- counts.get.map(_.acquired)
+    } yield assertEquals(acquired, 3)
+  }
+
+  test("a compare-and-set canceled mid-flight leaves the pool usable") {
+    val key = "canceled-mid-flight"
+    val singleConnection = Redis.Pool.Settings(maxTotal = 1, maxIdle = 1, idleTimeAllowedInPool = 1.minute)
+    IO(redisClient()).toResource
+      .flatMap(Redis[IO].customPooled(_, RedisCodec.Utf8, singleConnection))
+      .use { pool =>
+        val cache = RedisCache.fromPool(pool, FunctionK.id[IO])
+        for {
+          random <- Random.scalaUtilRandomSeedLong[IO](CancellationSeed)
+          _ <- cache.set(key, "original", SetArgs(None, None))
+          _ <- random.betweenLong(0L, 2.millis.toMicros + 1).flatMap { timeoutMicros =>
+            cache.updateExisting(key, "original")("original", 1.minute).timeout(timeoutMicros.micros).attempt
+          }.replicateA_(CanceledCompareAndSets)
+          _ <- cache.updateExisting(key, "original")("replacement", 1.minute)
+          stored <- cache.get(key)
+        } yield assertEquals(stored, "replacement".some)
+      }
+  }
+}
+
+object ConnectionPerOperationSuite {
+  /** Fixed so that every run cancels at the same sequence of timeouts. */
+  val CancellationSeed: Long = 20261204L
+  val CanceledCompareAndSets = 200
+
+  final case class ConnectionCounts(open: Int, acquired: Int) {
+    def opened: ConnectionCounts = ConnectionCounts(open + 1, acquired + 1)
+    def closed: ConnectionCounts = ConnectionCounts(open - 1, acquired)
+  }
+
+  object ConnectionCounts {
+    val none: ConnectionCounts = ConnectionCounts(0, 0)
+  }
+}

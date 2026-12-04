@@ -3,9 +3,11 @@ package com.dwolla.redis
 import cats.*
 import cats.effect.{Trace as _, *}
 import cats.syntax.all.*
+import dev.profunktor.redis4cats.RedisCommands
 import dev.profunktor.redis4cats.algebra.*
 import dev.profunktor.redis4cats.effects.*
 import natchez.*
+import org.typelevel.keypool.KeyPool
 
 import scala.concurrent.duration.*
 import scala.util.control.NoStackTrace
@@ -131,11 +133,65 @@ trait RedisCache[F[_], K, V] { outer =>
 }
 
 object RedisCache extends RedisCachePlatform {
-  def apply[F[_] : Temporal : Trace, K: TraceableValue, V : TraceableValue](instance: Getter[F, K, V] & Setter[F, K, V] & KeyCommands[F, K] & HighLevelTx[F] & Watcher[F, K],
-                                                                            transactionalRetryPolicy: F ~> F): RedisCache[F, K, V] = {
-    val core = RedisCore(instance)
-    val tx = TransactionalRedisCommandsAlgebra(core, instance, transactionalRetryPolicy)
-    new RedisCacheImpl(core, tx)
+  /** The redis4cats commands a [[RedisCache]] issues over one connection. */
+  type Commands[F[_], K, V] =
+    Getter[F, K, V] & Setter[F, K, V] & KeyCommands[F, K] & HighLevelTx[F] & Watcher[F, K]
+
+  /**
+   * A cache that borrows a connection from `connections` for each operation
+   * and releases it when the operation completes, so no connection is held
+   * between operations. A compare-and-set keeps its one connection across
+   * every attempt `transactionalRetryPolicy` makes.
+   *
+   * Each use of `connections` must yield a connection that no other caller
+   * is using at the same time, such as a fresh connection from
+   * `Redis[F].fromClient` or one taken from a pool (see [[fromPool]]):
+   * compare-and-sets that interleave their WATCH, MULTI, and EXEC on one
+   * connection lose their atomicity.
+   *
+   * @param connections              connections to Redis, one acquired per operation
+   * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
+   */
+  def apply[F[_] : Temporal : Trace, K: TraceableValue, V : TraceableValue](connections: Resource[F, Commands[F, K, V]],
+                                                                            transactionalRetryPolicy: F ~> F): RedisCache[F, K, V] =
+    new ConnectionPerOperation(connections.map { connection =>
+      val core = RedisCore(connection)
+      val tx = TransactionalRedisCommandsAlgebra(core, connection, transactionalRetryPolicy)
+      new RedisCacheImpl(core, tx)
+    })
+
+  /**
+   * A cache that takes a connection from `pool` for each operation and
+   * returns it when the operation completes. See [[apply]].
+   *
+   * @param pool                     a pool of connections, such as one built by `Redis[F].pooled`
+   * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
+   */
+  def fromPool[F[_] : Temporal : Trace, K: TraceableValue, V : TraceableValue](pool: KeyPool[F, Unit, RedisCommands[F, K, V]],
+                                                                               transactionalRetryPolicy: F ~> F): RedisCache[F, K, V] =
+    apply(pool.take(()).map(_.value), transactionalRetryPolicy)
+
+  /**
+   * Runs each operation on an instance borrowed from `connections`, each of
+   * which issues its commands over a single connection, and releases that
+   * instance when the operation completes.
+   */
+  private[redis] class ConnectionPerOperation[F[_] : MonadCancelThrow, K, V](connections: Resource[F, RedisCache[F, K, V]]) extends RedisCache[F, K, V] {
+    override def get(key: K): F[Option[V]] =
+      connections.use(_.get(key))
+
+    override def set(key: K, value: V, setArgs: SetArgs): F[Boolean] =
+      connections.use(_.set(key, value, setArgs))
+
+    override def del(key: K): F[Long] =
+      connections.use(_.del(key))
+
+    override def updateExisting(key: K, existing: V)
+                               (newValue: V, expiresIn: FiniteDuration): F[Unit] =
+      connections.use(_.updateExisting(key, existing)(newValue, expiresIn))
+
+    override def deleteExisting(key: K, existing: V): F[Unit] =
+      connections.use(_.deleteExisting(key, existing))
   }
 
   private[redis] class RedisCacheImpl[F[_], K, V](core: RedisCore[F, K, V],
