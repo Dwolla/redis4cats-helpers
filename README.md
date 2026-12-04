@@ -129,10 +129,10 @@ Metrics come from the meter named `com.dwolla.redis`:
 
 | Metric | Type | Unit | Attributes |
 | --- | --- | --- | --- |
-| `db.client.operation.duration` | histogram of `Double` | `s` | `db.system.name`, `db.operation.name`, and `error.type` when the operation failed or was canceled |
+| `com.dwolla.redis.operation.duration` | histogram of `Double` | `s` | `db.system.name`, `db.operation.name`, and `error.type` when the operation failed or was canceled |
 | `com.dwolla.redis.compare_and_set.attempts` | counter of `Long` | `{attempt}` | `db.operation.name`, `com.dwolla.redis.compare_and_set.outcome` |
 
-`db.client.operation.duration` follows the database semantic conventions and uses their advisory bucket boundaries: `0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0` seconds. The duration includes connection acquisition, and is recorded whether the operation succeeds, fails, or is canceled. For a canceled operation, `error.type` is `canceled`; for a failure it is the exception's class name.
+`com.dwolla.redis.operation.duration` times one cache operation, with all of its Redis commands and any retries. It isn't the OpenTelemetry database semantic convention's `db.client.operation.duration`, which times a single database call. Its bucket boundaries are `0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0` seconds. The duration includes connection acquisition, and is recorded whether the operation succeeds, fails, or is canceled. For a canceled operation, `error.type` is `canceled`; for a failure it is the exception's class name.
 
 The attempts counter counts every attempt of a compare-and-set, so an operation that a retry policy retried three times adds three.
 

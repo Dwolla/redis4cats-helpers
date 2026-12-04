@@ -180,7 +180,7 @@ object RedisCache extends RedisCachePlatform {
    * `ToAnyValue` instances under [[RedactionStrategy.OptIn]].
    *
    * It also records each operation's duration as the
-   * `db.client.operation.duration` histogram, and counts each
+   * `com.dwolla.redis.operation.duration` histogram, and counts each
    * compare-and-set attempt by outcome, through `MeterProvider[F]`.
    *
    * A compare-and-set compares the stored value with the expected one using

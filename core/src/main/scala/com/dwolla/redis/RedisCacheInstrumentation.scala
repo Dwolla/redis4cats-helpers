@@ -158,13 +158,11 @@ private[redis] object RedisCacheInstrumentation {
   val TracerScope = "com.dwolla.redis"
   val MeterScope = "com.dwolla.redis"
 
-  // Inlined from the stable semantic convention for db.client.operation.duration, because
-  // otel4s-semconv-metrics isn't a stable artifact; RedisCacheMetricsSuite checks them against it.
-  val OperationDurationName = "db.client.operation.duration"
+  val OperationDurationName = "com.dwolla.redis.operation.duration"
   val OperationDurationUnit = "s"
-  val OperationDurationDescription = "Duration of database client operations."
+  val OperationDurationDescription = "Duration of one cache operation, including all of its Redis commands and retries."
 
-  /** The advisory boundaries the database semantic conventions give the operation duration histogram. */
+  /** The bucket boundaries of the operation duration histogram, in seconds. */
   val OperationDurationBucketBoundaries: BucketBoundaries =
     BucketBoundaries(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 

@@ -16,7 +16,6 @@ import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.oteljava.AttributeConverters.*
 import org.typelevel.otel4s.oteljava.testkit.metrics.MetricsTestkit
 import org.typelevel.otel4s.semconv.attributes.{DbAttributes, ErrorAttributes}
-import org.typelevel.otel4s.semconv.metrics.DbMetrics
 import org.typelevel.otel4s.trace.TracerProvider
 import org.typelevel.otel4s.Attributes
 
@@ -62,6 +61,7 @@ class RedisCacheMetricsSuite extends CatsEffectSuite {
       val duration = durationOf(metrics)
       assertEquals(duration.getInstrumentationScopeInfo.getName, "com.dwolla.redis")
       assertEquals(duration.getUnit, "s")
+      assertEquals(duration.getDescription, "Duration of one cache operation, including all of its Redis commands and retries.")
       val points = duration.getHistogramData.getPoints.asScala.toList
       points.foreach { point =>
         assertEquals(point.getBoundaries.asScala.toList.map(_.doubleValue), ExpectedBoundaries)
@@ -161,22 +161,17 @@ class RedisCacheMetricsSuite extends CatsEffectSuite {
     }
   }
 
-  test("the inlined metric name, unit and description equal otel4s-semconv-metrics' DbMetrics.ClientOperationDuration") {
-    assertEquals(RedisCacheInstrumentation.OperationDurationName, DbMetrics.ClientOperationDuration.name)
-    assertEquals(RedisCacheInstrumentation.OperationDurationUnit, DbMetrics.ClientOperationDuration.unit)
-    assertEquals(RedisCacheInstrumentation.OperationDurationDescription, DbMetrics.ClientOperationDuration.description)
-  }
 }
 
 object RedisCacheMetricsSuite {
   final class ConnectionUnavailable extends RuntimeException("no connection available")
 
-  /** The advisory bucket boundaries OpenTelemetry's database semantic conventions give `db.client.operation.duration`. */
+  /** The bucket boundaries of the operation duration histogram. */
   val ExpectedBoundaries: List[Double] =
     List(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 
   def durationOf(metrics: List[MetricData]): MetricData =
-    metrics.find(_.getName == "db.client.operation.duration")
+    metrics.find(_.getName == "com.dwolla.redis.operation.duration")
       .getOrElse(sys.error(s"no duration histogram among ${metrics.map(_.getName)}"))
 
   def durationPoints(metrics: List[MetricData]): List[Attributes] =

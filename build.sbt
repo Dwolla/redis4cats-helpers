@@ -48,8 +48,6 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
         "com.dimafeng" %% "testcontainers-scala-core" % "0.44.1" % Test,
         "org.typelevel" %% "otel4s-oteljava-trace-testkit" % "1.2.0" % Test,
         "org.typelevel" %% "otel4s-oteljava-metrics-testkit" % "1.2.0" % Test,
-        // the stable metric definition the inlined constants must equal
-        "org.typelevel" %% "otel4s-semconv-metrics" % "1.2.0" % Test,
         // AttributeConverters, to decode a recorded span's attributes into the otel4s model
         "org.typelevel" %% "otel4s-oteljava-common" % "1.2.0" % Test,
         "org.slf4j" % "slf4j-simple" % "1.7.36" % Test,
