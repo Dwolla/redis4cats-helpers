@@ -206,6 +206,22 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
+  contractTest("set, deleteExisting, set, then updateExisting on the same key through one client all succeed") {
+    forAllNoShrinkF(entryGen, valueGen, valueGen, expiresInGen) { (entry, resetValueCandidate, updatedValueCandidate, expiresIn) =>
+      val resetValue = differentFrom(entry.value)(resetValueCandidate)
+      val updatedValue = differentFrom(resetValue)(updatedValueCandidate)
+      withFreshStore { store =>
+        for {
+          _ <- put(store, entry)
+          _ <- store.cache.deleteExisting(entry.key, entry.value)
+          _ <- put(store, entry.copy(value = resetValue))
+          _ <- store.cache.updateExisting(entry.key, resetValue)(updatedValue, expiresIn)
+          stored <- store.cache.get(entry.key)
+        } yield assertEquals(stored, updatedValue.some)
+      }
+    }
+  }
+
   contractTest("updateExisting to the value already held is idempotent") {
     forAllNoShrinkF(entryGen, expiresInGen, Gen.choose(2, 5)) { (entry, expiresIn, repetitions) =>
       withFreshStore { store =>

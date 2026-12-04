@@ -31,15 +31,23 @@ object TransactionalRedisCommandsAlgebra {
                                                                                                                             ) extends TransactionalRedisCommandsAlgebra[F, K, V] {
     private def executeIfValueIsUnchanged(key: K, existing: V)
                                          (operations: List[F[Unit]]): F[Unit] = transactionalRetryPolicy {
-      txCommands.watch(key)
-        .bracket { _ =>
-          for {
-            currentValue <- coreCommands.get(key)
-            _ <- currentValue.traverse_(cv => Trace[F].put("currentValue" -> cv))
-            _ <- UpdateOrDeleteExistingRedisValueException(key, existing, currentValue).raiseError.unlessA(currentValue.contains(existing))
-            _ <- txCommands.transact_(operations)
-          } yield ()
-        }(_ => txCommands.unwatch)
+      // UNWATCH runs inline on both the success and failure paths rather than as a
+      // bracket release: a finalizer's effects are discarded by stateful F (such as
+      // StateT, where the watch lives in the state). Only cancellation, which yields no
+      // state to preserve, relies on a finalizer.
+      MonadCancel[F].uncancelable { poll =>
+        txCommands.watch(key) >>
+          ReleaseAfter {
+            poll {
+              for {
+                currentValue <- coreCommands.get(key)
+                _ <- currentValue.traverse_(cv => Trace[F].put("currentValue" -> cv))
+                _ <- UpdateOrDeleteExistingRedisValueException(key, existing, currentValue).raiseError.unlessA(currentValue.contains(existing))
+                _ <- txCommands.transact_(operations)
+              } yield ()
+            }.onCancel(txCommands.unwatch)
+          }(txCommands.unwatch)
+      }
     }
 
     def updateExisting(key: K, existing: V)

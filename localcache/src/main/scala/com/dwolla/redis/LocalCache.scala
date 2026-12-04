@@ -489,16 +489,17 @@ class LocalRedisTransactions[F[_] : MonadCancelThrow : Clock : Console : Trace, 
   private def checkWatchesAndThenTransact[A](fa: StateT[F, InstanceState[K, V], A]): StateT[F, InstanceState[K, V], A] =
     Console[StF].println("entering LocalWatcher.checkWatchesAndThenTransact").whenA(verboseMode) >>
       Trace[StF].span("LocalWatcher.checkWatchesAndThenTransact") {
-        StateT
-          .inspectF[F, InstanceState[K, V], Unit] { instanceState =>
-            TransactionDiscarded.raiseError.unlessA {
-              instanceState.watches.forall { case (k, v) =>
-                instanceState.cacheState.get(k).exists(_._1 === v)
+        ReleaseAfter {
+          StateT
+            .inspectF[F, InstanceState[K, V], Unit] { instanceState =>
+              TransactionDiscarded.raiseError.unlessA {
+                instanceState.watches.forall { case (k, v) =>
+                  instanceState.cacheState.get(k).exists(_._1 === v)
+                }
               }
             }
-          }
-          .flatMap(_ => fa)
-          .guarantee(unwatch)
+            .flatMap(_ => fa)
+        }(unwatch)
           .guarantee(Console[StF].println("leaving LocalWatcher.checkWatchesAndThenTransact").whenA(verboseMode))
       }
 
