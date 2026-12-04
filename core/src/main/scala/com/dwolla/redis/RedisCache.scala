@@ -67,7 +67,9 @@ trait RedisCache[F[_], K, V] { outer =>
    * This allows using keys of a different type with the same cache.
    *
    * @param g A function mapping from the new key type `K2` to the original key type `K`.
-   * @return A new `RedisCache` instance that operates on the transformed key type `K2`.
+   * @return A new `RedisCache` instance that operates on the transformed key type `K2`. The
+   *         [[RedisCache.UpdateOrDeleteExistingRedisValueException]] it raises keeps the original
+   *         cache's types: its `key` is a `K`, not a `K2`.
    */
   final def contramapKey[K2](g: K2 => K): RedisCache[F, K2, V] = new RedisCache[F, K2, V] {
     override def get(key: K2): F[Option[V]] =
@@ -96,6 +98,8 @@ trait RedisCache[F[_], K, V] { outer =>
    * @param g A function that transforms a value of type `V2` back into a value of type `V`.
    * @param F An implicit `MonadThrow[F]` instance used for managing computations that may fail.
    * @return A new `RedisCache[F, K, V2]` instance that operates with the transformed value type `V2`.
+   *         The [[RedisCache.UpdateOrDeleteExistingRedisValueException]] it raises keeps the original
+   *         cache's types: its `expected` and `obtained` values are a `V`, not a `V2`.
    */
   final def imapValue[V2](f: V => Either[Throwable, V2])
                          (g: V2 => V)
@@ -164,6 +168,10 @@ object RedisCache extends RedisCachePlatform {
    * `Redis[F].fromClient` or one taken from a pool (see `fromPool`):
    * compare-and-sets that interleave their WATCH, MULTI, and EXEC on one
    * connection lose their atomicity.
+   *
+   * `Redis[F].fromClient` opens a new connection every time it is used, so
+   * passing it here pays for a connection setup on every operation. Prefer
+   * `fromPool`, which reuses pooled connections.
    *
    * Each operation runs inside an OpenTelemetry client span from
    * `TracerProvider[F]`, recording keys and values through their
