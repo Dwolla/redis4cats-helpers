@@ -80,6 +80,29 @@ class ConnectionPerOperationSuite extends CatsEffectSuite {
     } yield assertEquals(acquired, 3)
   }
 
+  test("a rejected compare-and-set releases its watch, so a later compare-and-set on another key succeeds") {
+    val singleConnection = Redis.Pool.Settings(maxTotal = 1, maxIdle = 1, idleTimeAllowedInPool = 1.minute)
+    IO(redisClient()).toResource
+      .flatMap(Redis[IO].customPooled(_, RedisCodec.Utf8, singleConnection))
+      .evalMap(RedisCache.fromPool(_, FunctionK.id[IO]))
+      .use { cache =>
+        // A plain SET of the rejected key between the two compare-and-sets makes a WATCH
+        // left behind by the rejected one abort the next EXEC with TransactionDiscarded.
+        for {
+          _ <- cache.set("rejected-key", "original", SetArgs(None, None))
+          _ <- cache.set("other-key", "original", SetArgs(None, None))
+          rejected <- cache.updateExisting("rejected-key", "not the stored value")("updated", 1.minute).attempt
+          _ = assert(rejected.left.exists(_.isInstanceOf[RedisCache.UpdateOrDeleteExistingRedisValueException[?, ?]]), clue(rejected))
+          _ <- cache.set("rejected-key", "changed by another writer", SetArgs(None, None))
+          next <- cache.updateExisting("other-key", "original")("updated", 1.minute).attempt
+          stored <- cache.get("other-key")
+        } yield {
+          assertEquals(next, Right(()))
+          assertEquals(stored, "updated".some)
+        }
+      }
+  }
+
   test("a compare-and-set canceled mid-flight leaves the pool usable") {
     val key = "canceled-mid-flight"
     val singleConnection = Redis.Pool.Settings(maxTotal = 1, maxIdle = 1, idleTimeAllowedInPool = 1.minute)
