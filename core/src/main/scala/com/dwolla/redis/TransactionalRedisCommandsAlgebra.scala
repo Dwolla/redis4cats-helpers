@@ -18,7 +18,7 @@ private[redis] trait TransactionalRedisCommandsAlgebra[F[_], K, V] {
 }
 
 private[redis] object TransactionalRedisCommandsAlgebra {
-  private[redis] def apply[F[_] : MonadCancelThrow, K, V](coreCommands: RedisCore[F, K, V],
+  private[redis] def apply[F[_] : MonadCancelThrow, K, V: Eq](coreCommands: RedisCore[F, K, V],
                                                           txCommands: HighLevelTx[F] & Watcher[F, K],
                                                           transactionalRetryPolicy: F ~> F,
                                                           compareAndSetObserver: CompareAndSetObserver[F],
@@ -26,7 +26,7 @@ private[redis] object TransactionalRedisCommandsAlgebra {
                                                          ): TransactionalRedisCommandsAlgebra[F, K, V] =
     new TransactionalRedisCommandsAlgebraImpl(coreCommands, txCommands, transactionalRetryPolicy, compareAndSetObserver, values)
 
-  private class TransactionalRedisCommandsAlgebraImpl[F[_] : MonadCancelThrow, K, V](coreCommands: RedisCore[F, K, V],
+  private class TransactionalRedisCommandsAlgebraImpl[F[_] : MonadCancelThrow, K, V: Eq](coreCommands: RedisCore[F, K, V],
                                                                                      txCommands: HighLevelTx[F] & Watcher[F, K],
                                                                                      transactionalRetryPolicy: F ~> F,
                                                                                      compareAndSetObserver: CompareAndSetObserver[F],
@@ -44,7 +44,7 @@ private[redis] object TransactionalRedisCommandsAlgebra {
             poll {
               for {
                 currentValue <- coreCommands.get(key)
-                _ <- UpdateOrDeleteExistingRedisValueException(operation, key, existing, currentValue, values).raiseError.unlessA(currentValue.contains(existing))
+                _ <- UpdateOrDeleteExistingRedisValueException(operation, key, existing, currentValue, values).raiseError.unlessA(currentValue.exists(_ === existing))
                 _ <- txCommands.transact_(operations)
               } yield ()
             }.onCancel(txCommands.unwatch)

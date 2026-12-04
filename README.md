@@ -67,6 +67,7 @@ Both constructors have an overload that takes a `RedactionStrategy` as the last 
 Keys and values appear in spans through their `ToAnyValue` instances (from [otel4s-tagless](https://github.com/Dwolla/natchez-tagless)), so a type decides how it is recorded. Use redis4cats' `Codecs.derive` to store a newtype, and give the newtype a `ToAnyValue` that hides anything sensitive:
 
 ```scala
+import cats.Eq
 import com.dwolla.tracing.otel4s.ToAnyValue
 import dev.profunktor.redis4cats.codecs.Codecs
 import dev.profunktor.redis4cats.codecs.splits.SplitEpi
@@ -78,11 +79,17 @@ final case class SessionToken(raw: String)
 object SessionToken {
   implicit val toAnyValue: ToAnyValue[SessionToken] =
     ToAnyValue.instance[SessionToken](_ => AnyValue.string("<redacted>"))
+
+  implicit val eq: Eq[SessionToken] = Eq.by(_.raw)
 }
 
 val codec: RedisCodec[String, SessionToken] =
   Codecs.derive(RedisCodec.Utf8, SplitEpi[String, SessionToken](SessionToken(_), _.raw))
 ```
+
+### Comparing values
+
+`updateExisting` and `deleteExisting` compare the stored value with `existing` using `Eq[V]`, and every constructor requires one. Strings, numbers, and other types with a cats `Eq` need nothing more. A newtype supplies one over the value it wraps, as `SessionToken` does above with `Eq.by(_.raw)`, or with `Eq.fromUniversalEquals` when the type's own `==` is the right comparison. A type whose `==` compares by reference, such as `Array[Byte]`, needs an `Eq` that compares its contents, for example `Eq.instance(java.util.Arrays.equals(_, _))`.
 
 `RedactionStrategy` decides what happens to values that a `ToAnyValue` doesn't already hide:
 

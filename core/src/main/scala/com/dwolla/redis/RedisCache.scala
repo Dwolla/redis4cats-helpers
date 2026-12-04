@@ -27,7 +27,8 @@ trait RedisCache[F[_], K, V] { outer =>
   def del(key: K): F[Long]
 
   /**
-   * Updates a key's value in the cache if the current value matches the expected value.
+   * Updates a key's value in the cache if the current value matches the expected value,
+   * as `Eq[V]` decides.
    *
    * The key's TTL is replaced by `expiresIn`, not preserved.
    *
@@ -47,7 +48,8 @@ trait RedisCache[F[_], K, V] { outer =>
                     (newValue: V, expiresIn: FiniteDuration): F[Unit]
 
   /**
-   * Deletes an existing key-value pair from the cache if the current value matches the expected value.
+   * Deletes an existing key-value pair from the cache if the current value matches the expected value,
+   * as `Eq[V]` decides.
    *
    * Not idempotent: once the key is deleted, repeating the call fails because the key is missing.
    *
@@ -181,11 +183,16 @@ object RedisCache extends RedisCachePlatform {
    * `db.client.operation.duration` histogram, and counts each
    * compare-and-set attempt by outcome, through `MeterProvider[F]`.
    *
+   * A compare-and-set compares the stored value with the expected one using
+   * `Eq[V]`, not universal equality, so value types such as `Array[Byte]`
+   * compare by content. A newtype over a value-like type can supply
+   * `Eq.by(_.value)`, or `Eq.fromUniversalEquals` when its own `==` is right.
+   *
    * @param connections              connections to Redis, one acquired per operation
    * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
    */
-  def apply[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: ToAnyValue](connections: Resource[F, Commands[F, K, V]],
-                                                                                                            transactionalRetryPolicy: F ~> F): F[RedisCache[F, K, V]] =
+  def apply[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: Eq : ToAnyValue](connections: Resource[F, Commands[F, K, V]],
+                                                                                                                 transactionalRetryPolicy: F ~> F): F[RedisCache[F, K, V]] =
     apply(connections, transactionalRetryPolicy, RedactionStrategy.OptIn)
 
   /**
@@ -197,9 +204,9 @@ object RedisCache extends RedisCachePlatform {
    * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
    * @param redactionStrategy        whether spans record values as their `ToAnyValue` renders them or as `?`
    */
-  def apply[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: ToAnyValue](connections: Resource[F, Commands[F, K, V]],
-                                                                                                            transactionalRetryPolicy: F ~> F,
-                                                                                                            redactionStrategy: RedactionStrategy): F[RedisCache[F, K, V]] =
+  def apply[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: Eq : ToAnyValue](connections: Resource[F, Commands[F, K, V]],
+                                                                                                                 transactionalRetryPolicy: F ~> F,
+                                                                                                                 redactionStrategy: RedactionStrategy): F[RedisCache[F, K, V]] =
     RedisCacheInstrumentation[F, K, V](redactionStrategy).map { instrumentation =>
       instrumentation.instrument(connections.map { connection =>
         val core = RedisCore(connection)
@@ -215,8 +222,8 @@ object RedisCache extends RedisCachePlatform {
    * @param pool                     a pool of connections, such as one built by `Redis[F].pooled`
    * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
    */
-  def fromPool[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: ToAnyValue](pool: KeyPool[F, Unit, RedisCommands[F, K, V]],
-                                                                                                               transactionalRetryPolicy: F ~> F): F[RedisCache[F, K, V]] =
+  def fromPool[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: Eq : ToAnyValue](pool: KeyPool[F, Unit, RedisCommands[F, K, V]],
+                                                                                                                    transactionalRetryPolicy: F ~> F): F[RedisCache[F, K, V]] =
     fromPool(pool, transactionalRetryPolicy, RedactionStrategy.OptIn)
 
   /**
@@ -228,9 +235,9 @@ object RedisCache extends RedisCachePlatform {
    * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
    * @param redactionStrategy        whether spans record values as their `ToAnyValue` renders them or as `?`
    */
-  def fromPool[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: ToAnyValue](pool: KeyPool[F, Unit, RedisCommands[F, K, V]],
-                                                                                                               transactionalRetryPolicy: F ~> F,
-                                                                                                               redactionStrategy: RedactionStrategy): F[RedisCache[F, K, V]] =
+  def fromPool[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: Eq : ToAnyValue](pool: KeyPool[F, Unit, RedisCommands[F, K, V]],
+                                                                                                                    transactionalRetryPolicy: F ~> F,
+                                                                                                                    redactionStrategy: RedactionStrategy): F[RedisCache[F, K, V]] =
     apply(pool.take(()).map(_.value), transactionalRetryPolicy, redactionStrategy)
 
   /**

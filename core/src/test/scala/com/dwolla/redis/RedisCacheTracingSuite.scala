@@ -267,6 +267,8 @@ object RedisCacheTracingSuite {
   final case class PrefixedValue(raw: String)
 
   object PrefixedValue {
+    implicit val prefixedValueEq: Eq[PrefixedValue] = Eq.by(_.raw)
+
     implicit val prefixedValueToAnyValue: ToAnyValue[PrefixedValue] =
       ToAnyValue.instance[PrefixedValue](v => AnyValue.string("v:" + v.raw))
   }
