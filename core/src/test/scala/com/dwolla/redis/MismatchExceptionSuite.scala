@@ -50,6 +50,13 @@ class MismatchExceptionSuite extends FunSuite {
     assert(reportLines.exists(_.endsWith(" line2")), clue(reportLines))
   }
 
+  test("a CRLF-separated value with an empty line renders without carriage returns or trailing spaces on continuation lines") {
+    val message = mismatch(optIn, "line1\r\n\r\nline3", "b".some).getMessage
+    assert(!message.contains("\r"), clue(message))
+    val continuationLines = message.linesIterator.dropWhile(!_.endsWith("Expected: line1")).slice(1, 3).toList
+    assertEquals(continuationLines, List("🔥", "🔥" + " " * 13 + "line3"))
+  }
+
   test("the exception keeps its typed fields") {
     val exception = mismatch(all, "a", "b".some)
     assertEquals(exception.operation, "updateExisting")

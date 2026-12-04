@@ -295,9 +295,9 @@ object RedisCache extends RedisCachePlatform {
       val problem = s"$operation found a different value than expected"
 
       def field(label: String, rendered: String): List[String] = {
-        val lines = rendered.split("\n", -1).toList
+        val lines = rendered.split("\r?\n", -1).toList
         val first = s"$Flame${" " * (LabelWidth - label.length)}$label ${lines.head}"
-        first :: lines.tail.map(line => s"$Flame${" " * (LabelWidth + 1)}$line")
+        first :: lines.tail.map(line => if (line.isEmpty) Flame else s"$Flame${" " * (LabelWidth + 1)}$line")
       }
 
       val report = List(
