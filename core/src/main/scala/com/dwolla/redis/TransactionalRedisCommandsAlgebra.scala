@@ -10,14 +10,14 @@ import dev.profunktor.redis4cats.effects.*
 
 import scala.concurrent.duration.*
 
-trait TransactionalRedisCommandsAlgebra[F[_], K, V] {
+private[redis] trait TransactionalRedisCommandsAlgebra[F[_], K, V] {
   def updateExisting(key: K, existing: V)
                     (newValue: V, expiresIn: FiniteDuration): F[Unit]
 
   def deleteExisting(key: K, existing: V): F[Unit]
 }
 
-object TransactionalRedisCommandsAlgebra {
+private[redis] object TransactionalRedisCommandsAlgebra {
   private[redis] def apply[F[_] : MonadCancelThrow, K, V](coreCommands: RedisCore[F, K, V],
                                                           txCommands: HighLevelTx[F] & Watcher[F, K],
                                                           transactionalRetryPolicy: F ~> F,

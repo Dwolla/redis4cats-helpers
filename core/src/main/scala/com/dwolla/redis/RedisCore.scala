@@ -5,7 +5,7 @@ import dev.profunktor.redis4cats.algebra.*
 import dev.profunktor.redis4cats.effects.*
 
 
-trait RedisCore[F[_], K, V] { outer =>
+private[redis] trait RedisCore[F[_], K, V] { outer =>
   def get(key: K): F[Option[V]]
 
   def set(key: K, value: V, setArgs: SetArgs): F[Boolean]
@@ -19,7 +19,7 @@ trait RedisCore[F[_], K, V] { outer =>
   }
 }
 
-object RedisCore {
+private[redis] object RedisCore {
   def apply[F[_], K, V](instance: Getter[F, K, V] & Setter[F, K, V] & KeyCommands[F, K]): RedisCore[F, K, V] =
     new DelegatingRedisCacheImpl(instance)
 
