@@ -189,8 +189,8 @@ class RedisCacheTracingSuite extends CatsEffectSuite with ScalaCheckEffectSuite 
           _ <- flushAll
           spans <- spansFrom { implicit tracerProvider =>
             for {
-              losesTheRace <- RedisCache(Resource.pure[IO, RedisCache.Commands[IO, String, String]](sharedConnection), FunctionK.id[IO])
-              retriesTheDiscard <- RedisCache(Resource.pure[IO, RedisCache.Commands[IO, String, String]](sharedConnection), discardsTheFirstAttempt)
+              losesTheRace <- RedisCache(sharedConnection.pure[Resource[IO, *]], FunctionK.id[IO])
+              retriesTheDiscard <- RedisCache(sharedConnection.pure[Resource[IO, *]], discardsTheFirstAttempt)
               _ <- otherWriter.set(key, "the winner's value")
               lost <- losesTheRace.updateExisting(key, "original")("the loser's value", 1.minute).attempt
               _ <- otherWriter.set(key, "original")
@@ -213,7 +213,7 @@ class RedisCacheTracingSuite extends CatsEffectSuite with ScalaCheckEffectSuite 
     val acquisitionFailure = new ConnectionUnavailable
     for {
       spans <- spansFrom { implicit tracerProvider =>
-        RedisCache(Resource.raiseError[IO, RedisCache.Commands[IO, String, String], Throwable](acquisitionFailure), FunctionK.id[IO])
+        RedisCache(acquisitionFailure.raiseError[Resource[IO, *], RedisCache.Commands[IO, String, String]], FunctionK.id[IO])
           .flatMap(_.get("unreachable-key").attempt)
           .map(assertEquals(_, Left(acquisitionFailure)))
       }

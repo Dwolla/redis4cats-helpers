@@ -3,6 +3,7 @@ package com.dwolla.redis
 import cats.*
 import cats.arrow.FunctionK
 import cats.effect.*
+import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import dev.profunktor.redis4cats.Redis
 import dev.profunktor.redis4cats.data.RedisCodec
@@ -118,7 +119,7 @@ class RedisCacheMetricsSuite extends CatsEffectSuite {
         for {
           _ <- flushAll
           metrics <- metricsFrom { implicit meterProvider =>
-            RedisCache(Resource.pure[IO, RedisCache.Commands[IO, String, String]](sharedConnection), discardsTheFirstAttempt)
+            RedisCache(sharedConnection.pure[Resource[IO, *]], discardsTheFirstAttempt)
               .flatMap(_.updateExisting(key, "original")("updated", 1.minute))
           }
         } yield {
@@ -126,7 +127,7 @@ class RedisCacheMetricsSuite extends CatsEffectSuite {
             attempts(metrics),
             Map(("updateExisting", "transaction_discarded") -> 1L, ("updateExisting", "committed") -> 1L),
           )
-          assertEquals(durationPoints(metrics).size, 1)
+          assertEquals(durationCounts(metrics), List(1L))
         }
       }
     }
@@ -135,7 +136,7 @@ class RedisCacheMetricsSuite extends CatsEffectSuite {
   test("a failing connection acquisition records error.type on its duration") {
     val acquisitionFailure = new ConnectionUnavailable
     metricsFrom { implicit meterProvider =>
-      RedisCache(Resource.raiseError[IO, RedisCache.Commands[IO, String, String], Throwable](acquisitionFailure), FunctionK.id[IO])
+      RedisCache(acquisitionFailure.raiseError[Resource[IO, *], RedisCache.Commands[IO, String, String]], FunctionK.id[IO])
         .flatMap(_.get("unreachable-key").attempt)
         .map(assertEquals(_, Left(acquisitionFailure)))
     }.map { metrics =>
@@ -147,9 +148,11 @@ class RedisCacheMetricsSuite extends CatsEffectSuite {
   }
 
   test("a canceled operation still records its duration, with error.type canceled") {
-    metricsFrom { implicit meterProvider =>
-      RedisCache(Resource.eval(IO.never[RedisCache.Commands[IO, String, String]]), FunctionK.id[IO])
-        .flatMap(_.get("never-acquired").timeoutTo(10.millis, IO.unit))
+    TestControl.executeEmbed {
+      metricsFrom { implicit meterProvider =>
+        RedisCache(IO.never[RedisCache.Commands[IO, String, String]].toResource, FunctionK.id[IO])
+          .flatMap(_.get("never-acquired").timeoutTo(10.millis, IO.unit))
+      }
     }.map { metrics =>
       assertEquals(
         durationPoints(metrics).map(_.get(ErrorAttributes.ErrorType).map(_.value)),
@@ -178,6 +181,10 @@ object RedisCacheMetricsSuite {
 
   def durationPoints(metrics: List[MetricData]): List[Attributes] =
     durationOf(metrics).getHistogramData.getPoints.asScala.toList.map(_.getAttributes.toScala)
+
+  /** How many durations each recorded point of the duration histogram holds. */
+  def durationCounts(metrics: List[MetricData]): List[Long] =
+    durationOf(metrics).getHistogramData.getPoints.asScala.toList.map(_.getCount)
 
   /** Compare-and-set attempts by (operation, outcome). */
   def attempts(metrics: List[MetricData]): Map[(String, String), Long] =
