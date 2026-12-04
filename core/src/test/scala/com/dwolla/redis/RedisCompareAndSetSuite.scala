@@ -47,18 +47,6 @@ class RedisCompareAndSetSuite extends CompareAndSetSuite {
       override def remainingTtl(key: String): IO[Option[FiniteDuration]] = commands.pttl(key)
     }
 
-  /*
-   * Known failure: updateExisting sends SET key value PX expiresIn.toMillis
-   * inside MULTI/EXEC. For an expiresIn under 1ms, Redis rejects that SET
-   * with "ERR invalid expire time in 'set' command" when EXEC runs it, but
-   * redis4cats's TxRunner joins the queued commands' fibers without
-   * inspecting their outcomes, so updateExisting completes successfully
-   * while the original value stays in place.
-   */
-  override protected def knownFailures: Set[String] = Set(
-    NonPositiveExpiresInReportedSuccess,
-  )
-
   test(s"with a retry-on-discard policy, every losing updateExisting observes the winner's value, in each of $Rounds rounds") {
     (1 to Rounds).toList.traverse_ { round =>
       freshStore.use { store =>

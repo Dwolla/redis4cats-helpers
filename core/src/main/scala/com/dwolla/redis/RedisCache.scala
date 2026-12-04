@@ -29,7 +29,8 @@ trait RedisCache[F[_], K, V] { outer =>
    * @param existing  The value that the key must currently hold in order to be successfully updated
    * @param newValue  The new value to replace the existing value
    * @param expiresIn The duration after which the new value should expire
-   * @return A computation that completes after the specified key's value has been updated
+   * @return A computation that completes after the specified key's value has been updated, or fails
+   *         with an `IllegalArgumentException` (raised in `F`) when `expiresIn` is under 1 millisecond
    */
   def updateExisting(key: K, existing: V)
                     (newValue: V, expiresIn: FiniteDuration): F[Unit]

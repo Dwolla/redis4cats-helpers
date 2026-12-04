@@ -55,6 +55,8 @@ object TransactionalRedisCommandsAlgebra {
       Trace[F].span("TransactionalRedisCommandsAlgebra.updateExisting") {
         val setArgs = SetArgs(SetArg.Ttl.Px(expiresIn))
         for {
+          // Redis rejects SET ... PX 0 when EXEC runs it, and redis4cats does not report that, so validate before WATCH
+          _ <- new IllegalArgumentException(s"expiresIn must be at least 1 millisecond, but was $expiresIn").raiseError[F, Unit].whenA(expiresIn < 1.millisecond)
           _ <- Trace[F].put("key" -> key, "existing" -> existing, "newValue" -> newValue, "setArgs" -> setArgs)
           _ <- executeIfValueIsUnchanged(key, existing)(List(coreCommands.set(key, newValue, setArgs).void))
         } yield ()

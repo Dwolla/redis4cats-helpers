@@ -279,15 +279,18 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest(NonPositiveExpiresInReportedSuccess) {
-    List(Duration.Zero, 500.micros, -1.second).traverse_ { expiresIn =>
+  contractTest("updateExisting with expiresIn under 1 millisecond raises IllegalArgumentException and leaves value and TTL untouched") {
+    forAllNoShrinkF(entryGen, valueGen, subMillisecondExpiresInGen) { (entry, newValue, expiresIn) =>
       withFreshStore { store =>
         for {
-          _ <- store.cache.set("key", "original", SetArgs(None, None))
-          outcome <- store.cache.updateExisting("key", "original")("replacement", expiresIn).attempt
-          stored <- store.cache.get("key")
-        } yield
-          if (outcome.isRight) assertNotEquals(stored, "original".some, s"updateExisting(expiresIn = $expiresIn) reported success but left the original value in place")
+          _ <- put(store, entry)
+          outcome <- store.cache.updateExisting(entry.key, entry.value)(newValue, expiresIn).attempt
+          stored <- store.cache.get(entry.key)
+          _ <- assertTtlUnchanged(store, entry)
+        } yield {
+          assertEquals(outcome.leftMap(_.getClass), Left(classOf[IllegalArgumentException]), clue(expiresIn))
+          assertEquals(stored, entry.value.some)
+        }
       }
     }
   }
@@ -402,8 +405,6 @@ object CompareAndSetSuite {
     "consecutive compare-and-set operations on one key through the same client each succeed when their expectation matches"
   val DeleteExistingThenOperationOnAnotherKey =
     "a successful deleteExisting does not block a later compare-and-set on another key through the same client"
-  val NonPositiveExpiresInReportedSuccess =
-    "updateExisting never reports success while leaving the original value in place, even for a non-positive expiresIn"
 
   final case class Entry(key: String, value: String, ttl: Option[FiniteDuration])
 
@@ -428,6 +429,10 @@ object CompareAndSetSuite {
 
   val expiresInGen: Gen[FiniteDuration] =
     Gen.choose(10.minutes.toMillis, 1.day.toMillis).map(_.millis)
+
+  /** Zero, negative, and positive durations that round down to zero milliseconds. */
+  val subMillisecondExpiresInGen: Gen[FiniteDuration] =
+    Gen.chooseNum(-1000000L, 999999L).map(_.nanos)
 
   val entryGen: Gen[Entry] =
     for {
