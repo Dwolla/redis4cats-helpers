@@ -20,6 +20,7 @@ import org.scalacheck.effect.PropF.forAllNoShrinkF
 import org.typelevel.otel4s.oteljava.AttributeConverters.*
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
 import org.typelevel.otel4s.semconv.attributes.{DbAttributes, ErrorAttributes}
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 import org.typelevel.otel4s.{AnyValue, Attributes}
 
@@ -29,6 +30,8 @@ import scala.jdk.CollectionConverters.*
 /** The spans [[RedisCache]] records, against a real Redis 7 in a container. */
 class RedisCacheTracingSuite extends CatsEffectSuite with ScalaCheckEffectSuite {
   import RedisCacheTracingSuite.*
+
+  private implicit val meterProvider: MeterProvider[IO] = MeterProvider.noop
 
   private val redisClient = ResourceSuiteLocalFixture("redis-client", RedisCompareAndSetSuite.redisContainerClient)
 

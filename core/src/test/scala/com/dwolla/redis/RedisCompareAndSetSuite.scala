@@ -12,6 +12,7 @@ import dev.profunktor.redis4cats.effect.Log.NoOp.*
 import dev.profunktor.redis4cats.effects.SetArgs
 import munit.AnyFixture
 import org.testcontainers.containers.wait.strategy.Wait
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration.*
@@ -22,6 +23,7 @@ class RedisCompareAndSetSuite extends CompareAndSetSuite {
   import RedisCompareAndSetSuite.*
 
   private implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop
+  private implicit val meterProvider: MeterProvider[IO] = MeterProvider.noop
 
   private val redisClient = ResourceSuiteLocalFixture("redis-client", redisContainerClient)
 

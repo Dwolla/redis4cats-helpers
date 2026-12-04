@@ -2,6 +2,7 @@ package com.dwolla.redis
 
 import cats.effect.*
 import cats.syntax.all.*
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration.*
@@ -12,6 +13,7 @@ import scala.concurrent.duration.*
  */
 class LocalCacheCompareAndSetSuite extends CompareAndSetSuite {
   private implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop
+  private implicit val meterProvider: MeterProvider[IO] = MeterProvider.noop
 
   override def freshStore: Resource[IO, CompareAndSetStore] =
     LocalCacheBuilder[IO, String, String].build().map { localCachePool =>

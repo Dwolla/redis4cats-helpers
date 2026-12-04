@@ -35,6 +35,7 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
         "dev.profunktor" %% "redis4cats-effects" % "2.0.5",
         "org.typelevel" %% "keypool" % "0.4.11",
         "org.typelevel" %% "otel4s-core-trace" % "1.2.0",
+        "org.typelevel" %% "otel4s-core-metrics" % "1.2.0",
         "org.typelevel" %% "otel4s-semconv" % "1.2.0",
         "com.dwolla" %% "otel4s-tagless" % "0.2.8",
         "io.circe" %% "circe-core" % "0.14.16",
@@ -45,6 +46,9 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
         "org.typelevel" %% "scalacheck-effect-munit" % "2.1.0" % Test,
         "com.dimafeng" %% "testcontainers-scala-core" % "0.44.1" % Test,
         "org.typelevel" %% "otel4s-oteljava-trace-testkit" % "1.2.0" % Test,
+        "org.typelevel" %% "otel4s-oteljava-metrics-testkit" % "1.2.0" % Test,
+        // the stable metric definition the inlined constants must equal
+        "org.typelevel" %% "otel4s-semconv-metrics" % "1.2.0" % Test,
         // AttributeConverters, to decode a recorded span's attributes into the otel4s model
         "org.typelevel" %% "otel4s-oteljava-common" % "1.2.0" % Test,
         "org.slf4j" % "slf4j-simple" % "1.7.36" % Test,

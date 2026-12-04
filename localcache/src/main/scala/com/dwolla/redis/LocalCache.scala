@@ -12,6 +12,7 @@ import dev.profunktor.redis4cats.algebra.{HighLevelTx, Watcher}
 import dev.profunktor.redis4cats.effects.{SetArg, SetArgs}
 import dev.profunktor.redis4cats.tx.{TransactionDiscarded, TxStore}
 import org.typelevel.keypool.KeyPool
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 import retry.*
 import retry.syntax.all.*
@@ -257,13 +258,13 @@ object LocalCache {
    * @param verboseMode         A Boolean flag to enable or disable verbose logging. Defaults to `false`.
    * @param transactionalRetryPolicy a `FunctionK` that may retry the effect when `TransactionDiscarded` is raised
    * @param redactionStrategy   whether spans record values as their `ToAnyValue` renders them or as `?`
-   * @tparam F An effect type that supports `Console`, `Temporal`, and `TracerProvider` type classes.
+   * @tparam F An effect type that supports `Console`, `Temporal`, `TracerProvider`, and `MeterProvider` type classes.
    * @tparam K The type of keys in the cache, which must have instances for `Ordering` and `ToAnyValue`.
    * @tparam V The type of values in the cache, which must have instances for `Eq` and `ToAnyValue`.
    * @return An effect that, when evaluated, returns the initialized `Resource[F, LocalCachePool[F, K, V]]`.
    */
   def apply[
-    F[_] : Temporal : Console : TracerProvider,
+    F[_] : Temporal : Console : TracerProvider : MeterProvider,
     K: Ordering : ToAnyValue,
     V : Eq : ToAnyValue,
   ](explodeWhen: PartialFunction[CacheOperation[K, V], Throwable],
@@ -595,6 +596,7 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
    * @param F   An implicit instance of `Temporal[F]`, providing the capability to work with temporal effects.
    * @param C   An implicit instance of `Console[F]`, enabling console input and output operations.
    * @param TP  An implicit instance of `TracerProvider[F]`, from which the cache's spans come.
+   * @param MP  An implicit instance of `MeterProvider[F]`, from which the cache's metrics come.
    * @param O   An implicit instance of `Ordering[K]`, providing a comparison mechanism for keys of type `K`.
    * @param KTV An implicit instance of `ToAnyValue[K]`, rendering cache keys of type `K` in spans.
    * @param VEq An implicit instance of `Eq[V]`, supplying equality comparison for cache values of type `V`.
@@ -609,6 +611,7 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
             F: Temporal[F],
             C: Console[F],
             TP: TracerProvider[F],
+            MP: MeterProvider[F],
             O: Ordering[K],
             KTV: ToAnyValue[K],
             VEq: Eq[V],

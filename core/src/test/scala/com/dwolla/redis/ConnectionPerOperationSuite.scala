@@ -10,6 +10,7 @@ import dev.profunktor.redis4cats.data.RedisCodec
 import dev.profunktor.redis4cats.effect.Log.NoOp.*
 import dev.profunktor.redis4cats.effects.SetArgs
 import munit.{AnyFixture, CatsEffectSuite}
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 
 import java.util.concurrent.TimeoutException
@@ -24,6 +25,7 @@ class ConnectionPerOperationSuite extends CatsEffectSuite {
   import ConnectionPerOperationSuite.*
 
   private implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop
+  private implicit val meterProvider: MeterProvider[IO] = MeterProvider.noop
 
   private val redisClient = ResourceSuiteLocalFixture("redis-client", RedisCompareAndSetSuite.redisContainerClient)
 

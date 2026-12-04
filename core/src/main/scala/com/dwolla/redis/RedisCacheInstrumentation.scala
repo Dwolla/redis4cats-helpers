@@ -2,14 +2,17 @@ package com.dwolla.redis
 
 import cats.*
 import cats.effect.*
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import com.dwolla.redis.RedisCache.UpdateOrDeleteExistingRedisValueException
 import com.dwolla.tracing.otel4s.ToAnyValue
 import dev.profunktor.redis4cats.effects.SetArgs
+import org.typelevel.otel4s.metrics.{BucketBoundaries, Counter, Histogram, MeterProvider}
 import org.typelevel.otel4s.semconv.attributes.{DbAttributes, ErrorAttributes}
 import org.typelevel.otel4s.trace.*
 import org.typelevel.otel4s.{AnyValue, Attribute, AttributeKey}
 
+import java.util.concurrent.TimeUnit
 import scala.concurrent.duration.FiniteDuration
 
 /** How one attempt of a compare-and-set ended. */
@@ -41,17 +44,22 @@ private[redis] trait CompareAndSetObserver[F[_]] { outer =>
 }
 
 /**
- * Records each [[RedisCache]] operation as an OpenTelemetry client span,
- * with its key and values rendered by [[RecordedValues]].
+ * Records each [[RedisCache]] operation as an OpenTelemetry client span, with
+ * its key and values rendered by [[RecordedValues]], and as one measurement
+ * of the operation duration histogram. Each compare-and-set attempt is also
+ * counted by its outcome.
  */
-private[redis] final class RedisCacheInstrumentation[F[_] : MonadCancelThrow, K, V](tracer: Tracer[F],
-                                                                                     val values: RecordedValues[K, V]) {
+private[redis] final class RedisCacheInstrumentation[F[_] : MonadCancelThrow : Clock, K, V](tracer: Tracer[F],
+                                                                                             operationDuration: Histogram[F, Double],
+                                                                                             compareAndSetAttempts: Counter[F, Long],
+                                                                                             val values: RecordedValues[K, V]) {
   import RedisCacheInstrumentation.*
 
-  /** Adds an event for each compare-and-set attempt to the span of the operation making it. */
+  /** Adds an event to the span, and a count to the attempts counter, for each compare-and-set attempt. */
   val compareAndSetObserver: CompareAndSetObserver[F] = new CompareAndSetObserver[F] {
     override def attempted(operation: String, outcome: CompareAndSetOutcome): F[Unit] =
-      tracer.currentSpanOrNoop.flatMap(_.addEvent(CompareAndSetAttemptEvent, CompareAndSetOutcomeAttribute(outcome.name)))
+      tracer.currentSpanOrNoop.flatMap(_.addEvent(CompareAndSetAttemptEvent, CompareAndSetOutcomeAttribute(outcome.name))) >>
+        compareAndSetAttempts.add(1L, DbAttributes.DbOperationName(operation), CompareAndSetOutcomeAttribute(outcome.name))
   }
 
   /**
@@ -101,20 +109,70 @@ private[redis] final class RedisCacheInstrumentation[F[_] : MonadCancelThrow, K,
 
   private def span[A](operation: String, attributes: Attribute[?]*)(f: Span[F] => F[A]): F[A] = {
     val allAttributes = List(DbAttributes.DbSystemName(DbSystemNameRedis), DbAttributes.DbOperationName(operation)) ++ attributes
-    tracer.spanBuilder(operation)
-      .withSpanKind(SpanKind.Client)
-      .addAttributes(allAttributes)
-      .withFinalizationStrategy(recordsErrorType)
-      .build
-      .use(f)
+    recordingDuration(operation) {
+      tracer.spanBuilder(operation)
+        .withSpanKind(SpanKind.Client)
+        .addAttributes(allAttributes)
+        .withFinalizationStrategy(recordsErrorType)
+        .build
+        .use(f)
+    }
   }
+
+  /** Records how long `operation` took, whether it succeeded, failed, or was canceled. */
+  private def recordingDuration[A](operation: String)(fa: F[A]): F[A] =
+    Clock[F].monotonic.flatMap { start =>
+      fa.guaranteeCase { outcome =>
+        Clock[F].monotonic.flatMap { end =>
+          val errorType = outcome match {
+            case Outcome.Succeeded(_) => none[Attribute[String]]
+            case Outcome.Errored(e) => ErrorAttributes.ErrorType(e.getClass.getName).some
+            case Outcome.Canceled() => ErrorAttributes.ErrorType(CanceledErrorType).some
+          }
+          operationDuration.record(
+            (end - start).toUnit(TimeUnit.SECONDS),
+            List(DbAttributes.DbSystemName(DbSystemNameRedis), DbAttributes.DbOperationName(operation)) ++ errorType.toList,
+          )
+        }
+      }
+    }
 }
 
 private[redis] object RedisCacheInstrumentation {
-  def apply[F[_] : MonadCancelThrow : TracerProvider, K: ToAnyValue, V: ToAnyValue](redactionStrategy: RedactionStrategy): F[RedisCacheInstrumentation[F, K, V]] =
-    TracerProvider[F].tracer(TracerScope).get.map(new RedisCacheInstrumentation(_, new RecordedValues[K, V](redactionStrategy)))
+  def apply[F[_] : MonadCancelThrow : Clock : TracerProvider : MeterProvider, K: ToAnyValue, V: ToAnyValue](redactionStrategy: RedactionStrategy): F[RedisCacheInstrumentation[F, K, V]] =
+    for {
+      tracer <- TracerProvider[F].tracer(TracerScope).get
+      meter <- MeterProvider[F].meter(MeterScope).get
+      operationDuration <- meter
+        .histogram[Double](OperationDurationName)
+        .withUnit(OperationDurationUnit)
+        .withDescription(OperationDurationDescription)
+        .withExplicitBucketBoundaries(OperationDurationBucketBoundaries)
+        .create
+      compareAndSetAttempts <- meter
+        .counter[Long](CompareAndSetAttemptsName)
+        .withUnit(CompareAndSetAttemptsUnit)
+        .create
+    } yield new RedisCacheInstrumentation(tracer, operationDuration, compareAndSetAttempts, new RecordedValues[K, V](redactionStrategy))
 
   val TracerScope = "com.dwolla.redis"
+  val MeterScope = "com.dwolla.redis"
+
+  // Inlined from the stable semantic convention for db.client.operation.duration, because
+  // otel4s-semconv-metrics isn't a stable artifact; RedisCacheMetricsSuite checks them against it.
+  val OperationDurationName = "db.client.operation.duration"
+  val OperationDurationUnit = "s"
+  val OperationDurationDescription = "Duration of database client operations."
+
+  /** The advisory boundaries the database semantic conventions give the operation duration histogram. */
+  val OperationDurationBucketBoundaries: BucketBoundaries =
+    BucketBoundaries(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+
+  val CompareAndSetAttemptsName = "com.dwolla.redis.compare_and_set.attempts"
+  val CompareAndSetAttemptsUnit = "{attempt}"
+
+  /** `error.type` for a canceled operation; the semantic conventions allow a low-cardinality, instrumentation-specific value. */
+  val CanceledErrorType = "canceled"
 
   // the stable semconv names db.system.name but its value enum has no case for Redis
   val DbSystemNameRedis = "redis"

@@ -11,6 +11,7 @@ import munit.CatsEffectSuite
 import org.typelevel.otel4s.AnyValue
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
 import org.typelevel.otel4s.semconv.attributes.DbAttributes
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration.*
@@ -18,6 +19,8 @@ import scala.concurrent.duration.*
 /** [[LocalCache]]'s `cache` records the same spans as the Redis-backed [[RedisCache]]. */
 class LocalCacheTracingSuite extends CatsEffectSuite {
   import RedisCacheTracingSuite.*
+
+  private implicit val meterProvider: MeterProvider[IO] = MeterProvider.noop
 
   private def spansFrom(f: RedisCache[IO, String, String] => IO[Any]): IO[List[SpanData]] =
     spansFromConfigured(builder => builder)(f)
