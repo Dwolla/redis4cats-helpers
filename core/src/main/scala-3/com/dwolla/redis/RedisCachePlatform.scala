@@ -2,9 +2,7 @@ package com.dwolla.redis
 
 import cats.tagless.aop.{Aspect, Instrument, Instrumentation}
 import cats.~>
-import com.dwolla.redis.TraceableValueInstances.*
 import dev.profunktor.redis4cats.effects
-import natchez.TraceableValue
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -57,13 +55,7 @@ private[redis] trait RedisCachePlatform extends RedisCachePlatformLowPriority:
       override def mapK[F[_], G[_]](af: RedisCache[F, K, V])(fk: F ~> G): RedisCache[G, K, V] =
         new RedisCacheMapKd(af, fk)
 
-private sealed trait RedisCachePlatformLowPriority extends RedisCachePlatformLowestPriority:
-  this: RedisCachePlatform =>
-
-  implicit def traceableValueAspect[K: TraceableValue, V: TraceableValue]: Aspect[[F[_]] =>> RedisCache[F, K, V], TraceableValue, TraceableValue] =
-    derivedAspect[K, V, TraceableValue, TraceableValue]
-
-private sealed trait RedisCachePlatformLowestPriority:
+private sealed trait RedisCachePlatformLowPriority:
   implicit def instrument[K, V]: Instrument[[F[_]] =>> RedisCache[F, K, V]] =
     new Instrument[[F[_]] =>> RedisCache[F, K, V]]:
       override def instrument[F[_]](af: RedisCache[F, K, V]): RedisCache[Instrumentation[F, *], K, V] =

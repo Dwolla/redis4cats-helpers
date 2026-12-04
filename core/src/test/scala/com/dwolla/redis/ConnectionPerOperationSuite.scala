@@ -10,6 +10,7 @@ import dev.profunktor.redis4cats.data.RedisCodec
 import dev.profunktor.redis4cats.effect.Log.NoOp.*
 import dev.profunktor.redis4cats.effects.SetArgs
 import munit.{AnyFixture, CatsEffectSuite}
+import org.typelevel.otel4s.trace.TracerProvider
 
 import java.util.concurrent.TimeoutException
 import scala.concurrent.duration.*
@@ -22,7 +23,7 @@ import scala.concurrent.duration.*
 class ConnectionPerOperationSuite extends CatsEffectSuite {
   import ConnectionPerOperationSuite.*
 
-  private implicit val noopTrace: natchez.Trace[IO] = natchez.Trace.Implicits.noop
+  private implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop
 
   private val redisClient = ResourceSuiteLocalFixture("redis-client", RedisCompareAndSetSuite.redisContainerClient)
 
@@ -47,7 +48,7 @@ class ConnectionPerOperationSuite extends CatsEffectSuite {
   test("no connection is open between operations") {
     for {
       counts <- Ref[IO].of(ConnectionCounts.none)
-      cache = RedisCache(countedConnections(counts), FunctionK.id[IO])
+      cache <- RedisCache(countedConnections(counts), FunctionK.id[IO])
       openAfterEach <- everyOperation(cache, "no-connection-between-operations").traverse(_ >> counts.get.map(_.open))
     } yield assertEquals(openAfterEach, List.fill(openAfterEach.size)(0))
   }
@@ -55,7 +56,8 @@ class ConnectionPerOperationSuite extends CatsEffectSuite {
   test("each operation borrows exactly one connection") {
     for {
       counts <- Ref[IO].of(ConnectionCounts.none)
-      operations = everyOperation(RedisCache(countedConnections(counts), FunctionK.id[IO]), "one-connection-per-operation")
+      cache <- RedisCache(countedConnections(counts), FunctionK.id[IO])
+      operations = everyOperation(cache, "one-connection-per-operation")
       _ <- operations.sequence_
       acquired <- counts.get.map(_.acquired)
     } yield assertEquals(acquired, operations.size)
@@ -68,7 +70,7 @@ class ConnectionPerOperationSuite extends CatsEffectSuite {
     val key = "one-connection-across-retries"
     for {
       counts <- Ref[IO].of(ConnectionCounts.none)
-      cache = RedisCache(countedConnections(counts), runsEveryAttemptTwice)
+      cache <- RedisCache(countedConnections(counts), runsEveryAttemptTwice)
       _ <- cache.set(key, "original", SetArgs(None, None))
       _ <- cache.updateExisting(key, "original")("original", 1.minute)
       _ <- cache.deleteExisting(key, "original").attempt
@@ -81,8 +83,8 @@ class ConnectionPerOperationSuite extends CatsEffectSuite {
     val singleConnection = Redis.Pool.Settings(maxTotal = 1, maxIdle = 1, idleTimeAllowedInPool = 1.minute)
     IO(redisClient()).toResource
       .flatMap(Redis[IO].customPooled(_, RedisCodec.Utf8, singleConnection))
-      .use { pool =>
-        val cache = RedisCache.fromPool(pool, FunctionK.id[IO])
+      .evalMap(RedisCache.fromPool(_, FunctionK.id[IO]))
+      .use { cache =>
         // A plain SET between the canceled compare-and-set and the next one makes a
         // WATCH the canceled one left behind abort the next EXEC with TransactionDiscarded.
         def cancelThenCompareAndSet(random: Random[IO], iteration: Int): IO[Unit] =

@@ -2,6 +2,7 @@ package com.dwolla.redis
 
 import cats.effect.*
 import cats.syntax.all.*
+import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration.*
 
@@ -10,7 +11,7 @@ import scala.concurrent.duration.*
  * claims to provide Redis semantics for UpdateExisting and DeleteExisting.
  */
 class LocalCacheCompareAndSetSuite extends CompareAndSetSuite {
-  private implicit val noopTrace: natchez.Trace[IO] = natchez.Trace.Implicits.noop
+  private implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop
 
   override def freshStore: Resource[IO, CompareAndSetStore] =
     LocalCacheBuilder[IO, String, String].build().map { localCachePool =>

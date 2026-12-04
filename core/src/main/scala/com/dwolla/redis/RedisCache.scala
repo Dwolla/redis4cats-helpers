@@ -1,13 +1,14 @@
 package com.dwolla.redis
 
 import cats.*
-import cats.effect.{Trace as _, *}
+import cats.effect.*
 import cats.syntax.all.*
+import com.dwolla.tracing.otel4s.ToAnyValue
 import dev.profunktor.redis4cats.RedisCommands
 import dev.profunktor.redis4cats.algebra.*
 import dev.profunktor.redis4cats.effects.*
-import natchez.*
 import org.typelevel.keypool.KeyPool
+import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration.*
 import scala.util.control.NoStackTrace
@@ -145,31 +146,65 @@ object RedisCache extends RedisCachePlatform {
    *
    * Each use of `connections` must yield a connection that no other caller
    * is using at the same time, such as a fresh connection from
-   * `Redis[F].fromClient` or one taken from a pool (see [[fromPool]]):
+   * `Redis[F].fromClient` or one taken from a pool (see `fromPool`):
    * compare-and-sets that interleave their WATCH, MULTI, and EXEC on one
    * connection lose their atomicity.
+   *
+   * Each operation runs inside an OpenTelemetry client span from
+   * `TracerProvider[F]`, recording keys and values through their
+   * `ToAnyValue` instances under [[RedactionStrategy.OptIn]].
    *
    * @param connections              connections to Redis, one acquired per operation
    * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
    */
-  def apply[F[_] : Temporal : Trace, K: TraceableValue, V : TraceableValue](connections: Resource[F, Commands[F, K, V]],
-                                                                            transactionalRetryPolicy: F ~> F): RedisCache[F, K, V] =
-    new ConnectionPerOperation(connections.map { connection =>
-      val core = RedisCore(connection)
-      val tx = TransactionalRedisCommandsAlgebra(core, connection, transactionalRetryPolicy)
-      new RedisCacheImpl(core, tx)
-    })
+  def apply[F[_] : Temporal : TracerProvider, K: ToAnyValue, V: ToAnyValue](connections: Resource[F, Commands[F, K, V]],
+                                                                            transactionalRetryPolicy: F ~> F): F[RedisCache[F, K, V]] =
+    apply(connections, transactionalRetryPolicy, RedactionStrategy.OptIn)
+
+  /**
+   * A cache that borrows a connection from `connections` for each operation,
+   * as the two-argument `apply` does, recording values in its spans as
+   * `redactionStrategy` decides.
+   *
+   * @param connections              connections to Redis, one acquired per operation
+   * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
+   * @param redactionStrategy        whether spans record values as their `ToAnyValue` renders them or as `?`
+   */
+  def apply[F[_] : Temporal : TracerProvider, K: ToAnyValue, V: ToAnyValue](connections: Resource[F, Commands[F, K, V]],
+                                                                            transactionalRetryPolicy: F ~> F,
+                                                                            redactionStrategy: RedactionStrategy): F[RedisCache[F, K, V]] =
+    RedisCacheInstrumentation[F, K, V](redactionStrategy).map { instrumentation =>
+      instrumentation.instrument(connections.map { connection =>
+        val core = RedisCore(connection)
+        val tx = TransactionalRedisCommandsAlgebra(core, connection, transactionalRetryPolicy, instrumentation.compareAndSetObserver)
+        new RedisCacheImpl(core, tx)
+      })
+    }
 
   /**
    * A cache that takes a connection from `pool` for each operation and
-   * returns it when the operation completes. See [[apply]].
+   * returns it when the operation completes. See `apply`.
    *
    * @param pool                     a pool of connections, such as one built by `Redis[F].pooled`
    * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
    */
-  def fromPool[F[_] : Temporal : Trace, K: TraceableValue, V : TraceableValue](pool: KeyPool[F, Unit, RedisCommands[F, K, V]],
-                                                                               transactionalRetryPolicy: F ~> F): RedisCache[F, K, V] =
-    apply(pool.take(()).map(_.value), transactionalRetryPolicy)
+  def fromPool[F[_] : Temporal : TracerProvider, K: ToAnyValue, V: ToAnyValue](pool: KeyPool[F, Unit, RedisCommands[F, K, V]],
+                                                                               transactionalRetryPolicy: F ~> F): F[RedisCache[F, K, V]] =
+    fromPool(pool, transactionalRetryPolicy, RedactionStrategy.OptIn)
+
+  /**
+   * A cache that takes a connection from `pool` for each operation, as the
+   * two-argument `fromPool` does, recording values in its spans as
+   * `redactionStrategy` decides.
+   *
+   * @param pool                     a pool of connections, such as one built by `Redis[F].pooled`
+   * @param transactionalRetryPolicy wraps each compare-and-set, for example to retry it when Redis discards its transaction
+   * @param redactionStrategy        whether spans record values as their `ToAnyValue` renders them or as `?`
+   */
+  def fromPool[F[_] : Temporal : TracerProvider, K: ToAnyValue, V: ToAnyValue](pool: KeyPool[F, Unit, RedisCommands[F, K, V]],
+                                                                               transactionalRetryPolicy: F ~> F,
+                                                                               redactionStrategy: RedactionStrategy): F[RedisCache[F, K, V]] =
+    apply(pool.take(()).map(_.value), transactionalRetryPolicy, redactionStrategy)
 
   /**
    * Runs each operation on an instance borrowed from `connections`, each of

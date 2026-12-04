@@ -12,6 +12,7 @@ import dev.profunktor.redis4cats.effect.Log.NoOp.*
 import dev.profunktor.redis4cats.effects.SetArgs
 import munit.AnyFixture
 import org.testcontainers.containers.wait.strategy.Wait
+import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration.*
 
@@ -20,7 +21,7 @@ class RedisCompareAndSetSuite extends CompareAndSetSuite {
   import CompareAndSetSuite.*
   import RedisCompareAndSetSuite.*
 
-  private implicit val noopTrace: natchez.Trace[IO] = natchez.Trace.Implicits.noop
+  private implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop
 
   private val redisClient = ResourceSuiteLocalFixture("redis-client", redisContainerClient)
 
@@ -30,7 +31,7 @@ class RedisCompareAndSetSuite extends CompareAndSetSuite {
   private def pooledRedisCache(transactionalRetryPolicy: IO ~> IO): Resource[IO, RedisCache[IO, String, String]] =
     IO(redisClient()).toResource
       .flatMap(Redis[IO].pooled(_, RedisCodec.Utf8))
-      .map(RedisCache.fromPool(_, transactionalRetryPolicy))
+      .evalMap(RedisCache.fromPool(_, transactionalRetryPolicy))
 
   /**
    * Caches here don't retry discarded transactions, so a losing racer fails

@@ -1,0 +1,34 @@
+package com.dwolla.redis
+
+import munit.FunSuite
+import org.typelevel.otel4s.AnyValue
+
+class RecordedValuesSuite extends FunSuite {
+  private val optIn = new RecordedValues[String, String](RedactionStrategy.OptIn)
+  private val all = new RecordedValues[String, String](RedactionStrategy.All)
+
+  test("under OptIn, keys and values are recorded through their ToAnyValue") {
+    assertEquals(optIn.key("k"), AnyValue.string("k"))
+    assertEquals(optIn.value("v"), AnyValue.string("v"))
+  }
+
+  test("under All, every value is recorded as ? and keys are unaffected") {
+    assertEquals(all.key("k"), AnyValue.string("k"))
+    assertEquals(all.value("v"), AnyValue.string("?"))
+  }
+
+  test("text renders a string leaf raw and other leaves with their value's toString") {
+    assertEquals(optIn.text(AnyValue.string("line1\nline2")), "line1\nline2")
+    assertEquals(optIn.text(AnyValue.long(42L)), "42")
+    assertEquals(optIn.text(AnyValue.double(1.5)), "1.5")
+    assertEquals(optIn.text(AnyValue.boolean(true)), "true")
+  }
+
+  test("text renders sequences and maps as compact JSON") {
+    val structured = AnyValue.map(Map(
+      "name" -> AnyValue.string("a \"quoted\" name"),
+      "tags" -> AnyValue.seq(List(AnyValue.long(1L), AnyValue.boolean(false), AnyValue.empty)),
+    ))
+    assertEquals(optIn.text(structured), """{"name":"a \"quoted\" name","tags":[1,false,null]}""")
+  }
+}

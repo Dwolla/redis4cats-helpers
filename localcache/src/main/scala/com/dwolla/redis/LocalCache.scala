@@ -4,18 +4,15 @@ import cats.*
 import cats.data.{StateT, *}
 import cats.effect.std.*
 import cats.effect.syntax.all.*
-import cats.effect.{Trace as _, *}
+import cats.effect.*
 import cats.syntax.all.*
 import com.dwolla.redis.LocalCache.*
-import com.dwolla.redis.TraceableValueInstances.*
+import com.dwolla.tracing.otel4s.ToAnyValue
 import dev.profunktor.redis4cats.algebra.{HighLevelTx, Watcher}
 import dev.profunktor.redis4cats.effects.{SetArg, SetArgs}
 import dev.profunktor.redis4cats.tx.{TransactionDiscarded, TxStore}
-import io.circe.*
-import io.circe.literal.*
-import io.circe.syntax.*
-import natchez.*
 import org.typelevel.keypool.KeyPool
+import org.typelevel.otel4s.trace.TracerProvider
 import retry.*
 import retry.syntax.all.*
 
@@ -37,7 +34,7 @@ trait LocalCachePool[F[_], K, V] {
 
   /**
    * A cache that borrows an instance from the pool for each operation and
-   * returns it when the operation completes, as [[RedisCache.fromPool]] does
+   * returns it when the operation completes, as `RedisCache.fromPool` does
    * with Redis connections. Safe to share between concurrent callers.
    */
   def cache: RedisCache[F, K, V]
@@ -53,35 +50,24 @@ trait LocalCachePool[F[_], K, V] {
  * @param sleepAfterWhen      A partial function specifying conditions under which specific cache operations
  *                            should introduce delays. Defaults to an empty partial function.
  */
-private class ApplyCacheOperationModifications[
-  F[_] : Temporal : Trace,
-  K: TraceableValue,
-  V: TraceableValue,
-](explodeWhen: PartialFunction[CacheOperation[K, V], Throwable] = PartialFunction.empty,
-  sleepAfterWhen: PartialFunction[CacheOperation[K, V], FiniteDuration] = PartialFunction.empty,
- )
+private class ApplyCacheOperationModifications[F[_] : Temporal, K, V](explodeWhen: PartialFunction[CacheOperation[K, V], Throwable] = PartialFunction.empty,
+                                                                       sleepAfterWhen: PartialFunction[CacheOperation[K, V], FiniteDuration] = PartialFunction.empty,
+                                                                      )
   extends (F ~> Kleisli[F, CacheOperation[K, V], *]) {
 
   override def apply[A](fa: F[A]): Kleisli[F, CacheOperation[K, V], A] = {
     val explodeOrExecute: Kleisli[F, CacheOperation[K, V], A] =
       Kleisli { op =>
-        Trace[F].span(op.getClass.getSimpleName) {
-          Trace[F].put("op" -> op) >>
-            explodeWhen.lift(op)
-              .map(_.raiseError[F, A])
-              .getOrElse(fa)
-        }
+        explodeWhen.lift(op)
+          .map(_.raiseError[F, A])
+          .getOrElse(fa)
       }
 
     val maybeSleepAfter: Kleisli[F, CacheOperation[K, V], Unit] =
       Kleisli { op =>
         sleepAfterWhen
           .lift(op)
-          .traverse_ { d =>
-            Trace[F].span("sleeping after operation") {
-              Trace[F].put("operation" -> op, "sleep_duration" -> d) >> Temporal[F].sleep(d)
-            }
-          }
+          .traverse_(Temporal[F].sleep)
       }
 
     explodeOrExecute.flatTap(_ => maybeSleepAfter)
@@ -93,25 +79,15 @@ private class ApplyCacheOperationModifications[
  * `evalModify` method of the given [[AtomicCell]]. This materializes the state
  * transition represented by the input using the [[AtomicCell]] for concurrent access.
  */
-private class MaterializeStateTransitionsUsingAtomicCell[F[_] : Temporal : Trace, K: KeyEncoder, V: Encoder](cell: AtomicCell[F, CacheState[K, V]],
-                                                                                                             watches: AtomicCell[F, Watches[K, V]])
+private class MaterializeStateTransitionsUsingAtomicCell[F[_] : FlatMap, K, V](cell: AtomicCell[F, CacheState[K, V]],
+                                                                               watches: AtomicCell[F, Watches[K, V]])
   extends (StateT[F, InstanceState[K, V], *] ~> F) {
 
   override def apply[A](fa: StateT[F, InstanceState[K, V], A]): F[A] =
-    Trace[F].span("MaterializeStateTransitionsUsingAtomicCell.apply") {
-      cell.evalModify[A] { (preCacheState: CacheState[K, V]) =>
-        watches.evalModify[(CacheState[K, V], A)] { (preWatches: Watches[K, V]) =>
-          fa.run(InstanceState(preCacheState, preWatches))
-            .flatTap { case (postInstanceState, _) =>
-              Trace[F].put(
-                "preCacheState" -> preCacheState,
-                "preWatches" -> preWatches,
-                "postCacheState" -> postInstanceState.cacheState,
-                "postWatches" -> postInstanceState.watches,
-              )
-            }
-            .map(InstanceState.forEvalModify)
-        }
+    cell.evalModify[A] { (preCacheState: CacheState[K, V]) =>
+      watches.evalModify[(CacheState[K, V], A)] { (preWatches: Watches[K, V]) =>
+        fa.run(InstanceState(preCacheState, preWatches))
+          .map(InstanceState.forEvalModify)
       }
     }
 }
@@ -184,42 +160,31 @@ object LocalCache {
    * @tparam K the type of the key in the cache
    * @tparam V the type of the value in the cache
    */
-  private class LocalRedisCore[
-    F[_] : MonadCancelThrow : Clock : Console : Trace,
-    K: KeyEncoder : TraceableValue,
-    V: Encoder : TraceableValue
-  ] private[LocalCache](verboseMode: Boolean) extends RedisCore[StateT[F, CacheState[K, V], *], K, V] {
-    private type StF[a] = StateT[F, CacheState[K, V], a]
+  private class LocalRedisCore[F[_] : MonadCancelThrow : Clock : Console, K, V] private[LocalCache](verboseMode: Boolean)
+    extends RedisCore[StateT[F, CacheState[K, V], *], K, V] {
 
-    override def get(key: K): StateT[F, CacheState[K, V], Option[V]] = Trace[StF].span("LocalCache.get") {
-      Trace[StF].put("key" -> key) >>
-        StateT { (cache: CacheState[K, V]) =>
-          Clock[F].realTimeInstant
-            .flatTap(now => Console[F].println(s"get($key) using $cache at $now").whenA(verboseMode))
-            .flatMap { now =>
-              getFromCacheWithTtl(cache, now, key) match {
-                case CacheGet.Hit(v, ttl) =>
-                  Trace[F].log(s"found live value: ttl = $ttl, now = $now").as(cache -> v.some)
+    override def get(key: K): StateT[F, CacheState[K, V], Option[V]] =
+      StateT { (cache: CacheState[K, V]) =>
+        Clock[F].realTimeInstant
+          .flatTap(now => Console[F].println(s"get($key) using $cache at $now").whenA(verboseMode))
+          .map { now =>
+            getFromCacheWithTtl(cache, now, key) match {
+              case CacheGet.Hit(v, _) =>
+                cache -> v.some
 
-                case CacheGet.Miss =>
-                  (cache -> none[V]).pure[F]
+              case CacheGet.Miss =>
+                cache -> none[V]
 
-                case CacheGet.Expired(_, _) =>
-                  Trace[F].log("found expired value; removing it and returning None").as((cache - key) -> none[V])
-
-              }
-            }.guaranteeCase {
-              case Outcome.Succeeded(fa) =>
-                for {
-                  (state, output) <- fa
-                  _ <- Trace[F].put("returnValue" -> output)
-                  _ <- Console[F].println(s"get($key) returning ${(state, output)}").whenA(verboseMode)
-                } yield ()
-              case Outcome.Errored(t) => Console[F].println(s"get($key) failed with $t").whenA(verboseMode)
-              case Outcome.Canceled() => Console[F].println(s"get($key) canceled").whenA(verboseMode)
+              case CacheGet.Expired(_, _) =>
+                (cache - key) -> none[V]
             }
-        }
-    }
+          }.guaranteeCase {
+            case Outcome.Succeeded(fa) =>
+              fa.flatMap(stateAndOutput => Console[F].println(s"get($key) returning $stateAndOutput").whenA(verboseMode))
+            case Outcome.Errored(t) => Console[F].println(s"get($key) failed with $t").whenA(verboseMode)
+            case Outcome.Canceled() => Console[F].println(s"get($key) canceled").whenA(verboseMode)
+          }
+      }
 
     private def ttlToInstant(now: Instant, maybeTtl: Option[SetArg.Ttl]): Option[Instant] =
       maybeTtl.getOrElse(SetArg.Ttl.Keep) match {
@@ -234,57 +199,44 @@ object LocalCache {
       }
 
     override def set(key: K, value: V, setArgs: SetArgs): StateT[F, CacheState[K, V], Boolean] =
-      Trace[StF].span("LocalCache.set") {
-        Trace[StF].put("key" -> key, "value" -> value, "setArgs" -> setArgs) >>
-          StateT { (cache: CacheState[K, V]) =>
-            Clock[F].realTimeInstant
-              .flatTap(now => Console[F].println(s"set($key, $value, $setArgs) using $cache at $now").whenA(verboseMode))
-              .flatMap { now =>
-                setArgs match {
-                  case SetArgs(Some(SetArg.Existence.Nx), ttl) =>
-                    if (getFromCacheWithTtl(cache, now, key).isDefined) Trace[F].log("⚠️ SetNx but cache contains key, not updating").as(cache -> false)
-                    else Trace[F].log("✅ SetNx and cache does not contain key, updating").as(cache.updated(key, value -> ttlToInstant(now, ttl)) -> true)
+      StateT { (cache: CacheState[K, V]) =>
+        Clock[F].realTimeInstant
+          .flatTap(now => Console[F].println(s"set($key, $value, $setArgs) using $cache at $now").whenA(verboseMode))
+          .map { now =>
+            setArgs match {
+              case SetArgs(Some(SetArg.Existence.Nx), ttl) =>
+                if (getFromCacheWithTtl(cache, now, key).isDefined) cache -> false
+                else cache.updated(key, value -> ttlToInstant(now, ttl)) -> true
 
-                  case SetArgs(Some(SetArg.Existence.Xx), ttl) =>
-                    if (getFromCacheWithTtl(cache, now, key).isEmpty) Trace[F].log("⚠️ SetXx but cache does not contain key, not updating").as(cache -> false)
-                    else Trace[F].log("✅ SetXx and cache contains key, updating").as(cache.updated(key, value -> ttlToInstant(now, ttl)) -> true)
+              case SetArgs(Some(SetArg.Existence.Xx), ttl) =>
+                if (getFromCacheWithTtl(cache, now, key).isEmpty) cache -> false
+                else cache.updated(key, value -> ttlToInstant(now, ttl)) -> true
 
-                  case SetArgs(None, ttl) =>
-                    (cache.updated(key, value -> ttlToInstant(now, ttl)) -> true).pure[F]
-                }
-              }.guaranteeCase {
-                case Outcome.Succeeded(fa) =>
-                  for {
-                    (state, output) <- fa
-                    now <- Clock[F].realTimeInstant
-                    _ <- Trace[F].put("returnValue" -> output, "state" -> state, "now" -> now)
-                    _ <- Trace[F].log("Set Failed").unlessA(output)
-                    _ <- Console[F].println(s"set($key, $value, $setArgs) returning $output with new cache state $state").whenA(verboseMode)
-                  } yield ()
-                case Outcome.Errored(t) => Console[F].println(s"set($key, $value, $setArgs) failed with $t").whenA(verboseMode)
-                case Outcome.Canceled() => Console[F].println(s"set($key, $value, $setArgs) canceled").whenA(verboseMode)
+              case SetArgs(None, ttl) =>
+                cache.updated(key, value -> ttlToInstant(now, ttl)) -> true
+            }
+          }.guaranteeCase {
+            case Outcome.Succeeded(fa) =>
+              fa.flatMap { case (state, output) =>
+                Console[F].println(s"set($key, $value, $setArgs) returning $output with new cache state $state").whenA(verboseMode)
               }
+            case Outcome.Errored(t) => Console[F].println(s"set($key, $value, $setArgs) failed with $t").whenA(verboseMode)
+            case Outcome.Canceled() => Console[F].println(s"set($key, $value, $setArgs) canceled").whenA(verboseMode)
           }
       }
 
-    override def del(key: K): StateT[F, CacheState[K, V], Long] = Trace[StF].span("LocalCache.del") {
-      Trace[StF].put("key" -> key) >>
-        StateT { cache =>
-          Clock[F].realTimeInstant
-            .flatTap(now => Console[F].println(s"del($key) using $cache at $now").whenA(verboseMode))
-            .as((cache - key) -> (if (cache.contains(key)) 1L else 0L))
-            .guaranteeCase {
-              case Outcome.Succeeded(fa) =>
-                for {
-                  (state, output) <- fa
-                  _ <- Trace[F].put("returnValue" -> output)
-                  _ <- Console[F].println(s"del($key) returning ${(state, output)}").whenA(verboseMode)
-                } yield ()
-              case Outcome.Errored(t) => Console[F].println(s"del($key) failed with $t").whenA(verboseMode)
-              case Outcome.Canceled() => Console[F].println(s"del($key) canceled").whenA(verboseMode)
-            }
-        }
-    }
+    override def del(key: K): StateT[F, CacheState[K, V], Long] =
+      StateT { cache =>
+        Clock[F].realTimeInstant
+          .flatTap(now => Console[F].println(s"del($key) using $cache at $now").whenA(verboseMode))
+          .as((cache - key) -> (if (cache.contains(key)) 1L else 0L))
+          .guaranteeCase {
+            case Outcome.Succeeded(fa) =>
+              fa.flatMap(stateAndOutput => Console[F].println(s"del($key) returning $stateAndOutput").whenA(verboseMode))
+            case Outcome.Errored(t) => Console[F].println(s"del($key) failed with $t").whenA(verboseMode)
+            case Outcome.Canceled() => Console[F].println(s"del($key) canceled").whenA(verboseMode)
+          }
+      }
   }
 
   /**
@@ -294,34 +246,37 @@ object LocalCache {
    * The `StateT` effect allows us to logically call [[RedisCache.set]] inside [[RedisCache.updateExisting]], which would
    * normally cause a deadlock, since [[RedisCache.updateExisting]] obtains exclusive access to update the underlying
    * `AtomicCell[F, CacheState[K, V]]`. When the `set` operation is a `StateT`, it can be given the current
-   * state and allowed to compute the next state, which is then used by [[AtomicCell.evalModify]] to update the cell.
+   * state and allowed to compute the next state, which is then used by `AtomicCell.evalModify` to update the cell.
+   *
+   * The pool's `cache` records the same spans as `RedisCache.apply`.
    *
    * @param explodeWhen         A partial function specifying conditions under which specific cache operations
    *                            should throw exceptions. Defaults to an empty partial function.
    * @param sleepAfterWhen      A partial function specifying conditions under which specific cache operations
    *                            should introduce delays. Defaults to an empty partial function.
    * @param verboseMode         A Boolean flag to enable or disable verbose logging. Defaults to `false`.
-   * @param transactionalRetryPolicy a [[FunctionK]] that may retry the effect when [[TransactionDiscarded]] is raised
-   * @tparam F An effect type that supports `Console`, `Temporal`, and `Trace` type classes.
-   * @tparam K The type of keys in the cache, which must have instances for `KeyEncoder`,
-   *           `Ordering`, and `TraceableValue`.
-   * @tparam V The type of values in the cache, which must have instances for `Empty`, `Encoder`,
-   *           `Eq`, and `TraceableValue`.
+   * @param transactionalRetryPolicy a `FunctionK` that may retry the effect when `TransactionDiscarded` is raised
+   * @param redactionStrategy   whether spans record values as their `ToAnyValue` renders them or as `?`
+   * @tparam F An effect type that supports `Console`, `Temporal`, and `TracerProvider` type classes.
+   * @tparam K The type of keys in the cache, which must have instances for `Ordering` and `ToAnyValue`.
+   * @tparam V The type of values in the cache, which must have instances for `Eq` and `ToAnyValue`.
    * @return An effect that, when evaluated, returns the initialized `Resource[F, LocalCachePool[F, K, V]]`.
    */
   def apply[
-    F[_] : Temporal : Console : Trace,
-    K: KeyEncoder : Ordering : TraceableValue,
-    V : Encoder : Eq : TraceableValue,
+    F[_] : Temporal : Console : TracerProvider,
+    K: Ordering : ToAnyValue,
+    V : Eq : ToAnyValue,
   ](explodeWhen: PartialFunction[CacheOperation[K, V], Throwable],
     sleepAfterWhen: PartialFunction[CacheOperation[K, V], FiniteDuration],
     verboseMode: Boolean,
     transactionalRetryPolicy: StateT[F, InstanceState[K, V], *] ~> StateT[F, InstanceState[K, V], *],
+    redactionStrategy: RedactionStrategy,
    )
    (implicit Mk: Ref.Make[StateT[F, InstanceState[K, V], *]]): Resource[F, LocalCachePool[F, K, V]] =
-    AtomicCell[F].of(Map.empty[K, (V, Option[Instant])])
+    (AtomicCell[F].of(Map.empty[K, (V, Option[Instant])]), RedisCacheInstrumentation[F, K, V](redactionStrategy))
+      .tupled
       .toResource
-      .flatMap { (cacheStateCell: AtomicCell[F, CacheState[K, V]]) =>
+      .flatMap { case (cacheStateCell, instrumentation) =>
         KeyPool.Builder[F, Unit, AtomicCell[F, SortedMap[K, V]]] { (_: Unit) =>
             AtomicCell[F].of(SortedMap.empty[K, V]).toResource
           }
@@ -335,7 +290,7 @@ object LocalCache {
 
               val txInstance = LocalRedisTransactions[F, K, V](verboseMode)
               val tx: TransactionalRedisCommandsAlgebra[StF, K, V] =
-                TransactionalRedisCommandsAlgebra(core, txInstance, transactionalRetryPolicy)
+                TransactionalRedisCommandsAlgebra(core, txInstance, transactionalRetryPolicy, instrumentation.compareAndSetObserver.mapK(StateT.liftK[F, InstanceState[K, V]]))
 
               val impl = new RedisCache.RedisCacheImpl(core, tx)
                   .mapK(new MaterializeStateTransitionsUsingAtomicCell(cacheStateCell, instanceWatchesCell))
@@ -366,7 +321,7 @@ object LocalCache {
             new LocalCachePool[F, K, V] {
               override def cacheState: F[CacheState[K, V]] = cacheStateCell.get
               override val cache: RedisCache[F, K, V] =
-                new RedisCache.ConnectionPerOperation(redisCachePool.take(()).map(_.value))
+                instrumentation.instrument(redisCachePool.take(()).map(_.value))
             }
           }
       }
@@ -396,26 +351,12 @@ object LocalCache {
 /**
  * Retries transactions when `TransactionDiscarded` is raised by the underlying library.
  */
-class TransactionalRetryPolicy[F[_]: MonadThrow : Sleep : Trace] extends (F ~> F) {
-  private implicit val finiteDurationEncoder: Encoder[FiniteDuration] = Encoder[Long].contramap(_.toMillis)
-
-  private implicit val retryDetailsEncoder: Encoder[RetryDetails] = Encoder.instance { rd =>
-    json"""{
-            "retriesSoFar": ${rd.retriesSoFar},
-            "cumulativeDelayMs": ${rd.cumulativeDelay},
-            "givingUp": ${rd.givingUp},
-            "upcomingDelay":${rd.upcomingDelay}
-          }"""
-  }
-
-  private def addRetryDetailsToTrace(ex: Throwable, rd: RetryDetails): F[Unit] =
-    Trace[F].attachError(ex, "retryDetails" -> rd)
-
+class TransactionalRetryPolicy[F[_]: MonadThrow : Sleep] extends (F ~> F) {
   override def apply[A](fa: F[A]): F[A] =
     fa.retryingOnSomeErrors(
       _.isInstanceOf[TransactionDiscarded.type].pure[F],
       RetryPolicies.fullJitter(10.millis).join(RetryPolicies.limitRetries(3)),
-      addRetryDetailsToTrace
+      noop[F, Throwable]
     )
 }
 
@@ -455,85 +396,61 @@ object CacheOperation {
   case class UpdateExisting[K, V](key: K, existing: V, newValue: V, ttl: FiniteDuration) extends CacheOperation[K, V]
   case class Del[K](key: K) extends CacheOperation[K, Nothing]
   case class DeleteExisting[K, V](key: K, existing: V) extends CacheOperation[K, V]
-
-  private def stringFromTraceValue[A: TraceableValue](a: A): String = TraceableValue[A].toTraceValue(a) match {
-    case TraceValue.StringValue(value) => value
-    case TraceValue.BooleanValue(value) => value.toString
-    case TraceValue.NumberValue(value) => value.toString
-  }
-
-  implicit def traceableValue[K: TraceableValue, V: TraceableValue]: TraceableValue[CacheOperation[K, V]] = {
-    case Get(key) =>
-      s"Get(${stringFromTraceValue[K](key)})"
-    case Set(key, value, setArgs) =>
-      s"Set(${stringFromTraceValue[K](key)}, ${stringFromTraceValue[V](value)}, $setArgs)"
-    case UpdateExisting(key, existing, newValue, ttl) =>
-      s"UpdateExisting(${stringFromTraceValue[K](key)}, ${stringFromTraceValue[V](existing)}, ${stringFromTraceValue[V](newValue)}, $ttl)"
-    case DeleteExisting(key, existing) =>
-      s"DeleteExisting(${stringFromTraceValue[K](key)}, ${stringFromTraceValue[V](existing)}"
-    case Del(key) =>
-      s"Del(${stringFromTraceValue[K](key)})"
-  }
 }
 
 /**
- * A local in-memory implementation of the redis4cats interfaces [[HighLevelTx]] with [[Watcher]].
+ * A local in-memory implementation of the redis4cats interfaces `HighLevelTx` with `Watcher`.
  *
  * This is implemented in `StateT[F, InstanceState[K, V], *]` so that the list of `F[Unit]`s
  * passed to [[transact]] and [[transact_]] can be run inside the exclusive modification of an
- * [[AtomicCell]] without causing a deadlock.
+ * `AtomicCell` without causing a deadlock.
  *
  * @tparam K Type of the key used in the cache
  * @tparam V Type of the value stored in the cache
  * @param verboseMode when true, emit quite a bit of detail about operations to the console. otherwise, be quiet
  */
-class LocalRedisTransactions[F[_] : MonadCancelThrow : Clock : Console : Trace, K: Ordering : KeyEncoder, V: Eq : Encoder](verboseMode: Boolean)
-                                                                                                                          (implicit Mk: Ref.Make[StateT[F, InstanceState[K, V], *]])
+class LocalRedisTransactions[F[_] : MonadCancelThrow : Clock : Console, K: Ordering, V: Eq](verboseMode: Boolean)
+                                                                                           (implicit Mk: Ref.Make[StateT[F, InstanceState[K, V], *]])
   extends HighLevelTx[StateT[F, InstanceState[K, V], *]]
     with Watcher[StateT[F, InstanceState[K, V], *], K] {
   private type StF[a] = StateT[F, InstanceState[K, V], a]
 
   private def checkWatchesAndThenTransact[A](fa: StateT[F, InstanceState[K, V], A]): StateT[F, InstanceState[K, V], A] =
     Console[StF].println("entering LocalWatcher.checkWatchesAndThenTransact").whenA(verboseMode) >>
-      Trace[StF].span("LocalWatcher.checkWatchesAndThenTransact") {
-        ReleaseAfter {
-          StateT
-            .inspectF[F, InstanceState[K, V], Unit] { instanceState =>
-              TransactionDiscarded.raiseError.unlessA {
-                instanceState.watches.forall { case (k, v) =>
-                  instanceState.cacheState.get(k).exists(_._1 === v)
-                }
+      ReleaseAfter {
+        StateT
+          .inspectF[F, InstanceState[K, V], Unit] { instanceState =>
+            TransactionDiscarded.raiseError.unlessA {
+              instanceState.watches.forall { case (k, v) =>
+                instanceState.cacheState.get(k).exists(_._1 === v)
               }
             }
-            .flatMap(_ => fa)
-        }(unwatch)
-          .guarantee(Console[StF].println("leaving LocalWatcher.checkWatchesAndThenTransact").whenA(verboseMode))
-      }
+          }
+          .flatMap(_ => fa)
+      }(unwatch)
+        .guarantee(Console[StF].println("leaving LocalWatcher.checkWatchesAndThenTransact").whenA(verboseMode))
 
   override def transact[A](fs: TxStore[StateT[F, InstanceState[K, V], *], String, A] => List[StateT[F, InstanceState[K, V], Unit]]): StateT[F, InstanceState[K, V], Map[String, A]] =
     checkWatchesAndThenTransact {
-      Trace[StF].span("LocalWatcher.transact") {
-        for {
-          store <- Ref.of[StF, Map[String, A]](Map.empty).map { ref =>
-            new TxStore[StF, String, A] {
-              def get: StF[Map[String, A]] = ref.get
-              def set(key: String)(v: A): StF[Unit] = ref.update(_.updated(key, v))
-            }
+      for {
+        store <- Ref.of[StF, Map[String, A]](Map.empty).map { ref =>
+          new TxStore[StF, String, A] {
+            def get: StF[Map[String, A]] = ref.get
+            def set(key: String)(v: A): StF[Unit] = ref.update(_.updated(key, v))
           }
-          _ <- fs(store).sequence_
-          map <- store.get
-        } yield map
-      }
+        }
+        _ <- fs(store).sequence_
+        map <- store.get
+      } yield map
     }
 
   override def transact_(fs: List[StateT[F, InstanceState[K, V], Unit]]): StateT[F, InstanceState[K, V], Unit] =
-    checkWatchesAndThenTransact(Trace[StF].span("LocalWatcher.transact_")(fs.sequence_))
+    checkWatchesAndThenTransact(fs.sequence_)
 
-  override def watch(keys: K*): StateT[F, InstanceState[K, V], Unit] = Trace[StF].span("LocalWatcher.watch") {
+  override def watch(keys: K*): StateT[F, InstanceState[K, V], Unit] =
     StateT.modifyF { instanceState =>
-      for {
-        now <- Clock[F].realTimeInstant
-        newWatches =
+      Clock[F].realTimeInstant.map { now =>
+        val newWatches =
           keys.filterNot(instanceState.watches.keySet) // don't update existing watches
             .foldLeft(Map.empty[K, V]) { (acc, key) =>
               getFromCacheWithTtl(instanceState.cacheState, now, key) match {
@@ -542,40 +459,38 @@ class LocalRedisTransactions[F[_] : MonadCancelThrow : Clock : Console : Trace, 
               }
             }
 
-        watchState = instanceState.watches ++ newWatches
-        _ <- Trace[F].put("updated_watch_state" -> watchState.asJson)
-      } yield instanceState.withWatches(watchState)
+        instanceState.withWatches(instanceState.watches ++ newWatches)
+      }
     }
-  }
 
   override def unwatch: StateT[F, InstanceState[K, V], Unit] =
-    Trace[StF].span("LocalWatcher.unwatch") {
-      Console[StF].println("entering LocalWatcher.unwatch").whenA(verboseMode) >>
-        StateT.set[F, Watches[K, V]](SortedMap.empty)
-          .transformS[InstanceState[K, V]](_.watches, _.withWatches(_))
-          .guarantee(Console[StF].println("leaving LocalWatcher.unwatch").whenA(verboseMode))
-    }
+    Console[StF].println("entering LocalWatcher.unwatch").whenA(verboseMode) >>
+      StateT.set[F, Watches[K, V]](SortedMap.empty)
+        .transformS[InstanceState[K, V]](_.watches, _.withWatches(_))
+        .guarantee(Console[StF].println("leaving LocalWatcher.unwatch").whenA(verboseMode))
 }
 
 object LocalRedisTransactions {
-  def apply[F[_] : MonadCancelThrow : Clock : Console : Trace, K: Ordering : KeyEncoder, V: Eq : Encoder](verboseMode: Boolean)
-                                                                                                         (implicit Mk: Ref.Make[StateT[F, InstanceState[K, V], *]]): HighLevelTx[StateT[F, InstanceState[K, V], *]] & Watcher[StateT[F, InstanceState[K, V], *], K] =
+  def apply[F[_] : MonadCancelThrow : Clock : Console, K: Ordering, V: Eq](verboseMode: Boolean)
+                                                                         (implicit Mk: Ref.Make[StateT[F, InstanceState[K, V], *]]): HighLevelTx[StateT[F, InstanceState[K, V], *]] & Watcher[StateT[F, InstanceState[K, V], *], K] =
     new LocalRedisTransactions(verboseMode)
 }
 
 object LocalCacheBuilder {
-  def apply[F[_] : Temporal : Trace, K, V] = new LocalCacheBuilder[F, K, V](
+  def apply[F[_] : Temporal, K, V] = new LocalCacheBuilder[F, K, V](
     explodeWhen = PartialFunction.empty,
     sleepAfterWhen = PartialFunction.empty,
     verboseMode = false,
-    transactionalRetryPolicy = new TransactionalRetryPolicy[StateT[F, InstanceState[K, V], *]]
+    transactionalRetryPolicy = new TransactionalRetryPolicy[StateT[F, InstanceState[K, V], *]],
+    redactionStrategy = RedactionStrategy.OptIn,
   )
 }
 
 class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOperation[K, V], Throwable],
                                             sleepAfterWhen: PartialFunction[CacheOperation[K, V], FiniteDuration],
                                             verboseMode: Boolean,
-                                            transactionalRetryPolicy: StateT[F, InstanceState[K, V], *] ~> StateT[F, InstanceState[K, V], *]) {
+                                            transactionalRetryPolicy: StateT[F, InstanceState[K, V], *] ~> StateT[F, InstanceState[K, V], *],
+                                            redactionStrategy: RedactionStrategy) {
   /**
    * Configures the `LocalCacheBuilder` to throw exceptions when specific cache operations
    * match the provided partial function.
@@ -587,7 +502,7 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
    *         for throwing exceptions during certain cache operations.
    */
   def explodingWhen(pf: PartialFunction[CacheOperation[K, V], Throwable]): LocalCacheBuilder[F, K, V] =
-    new LocalCacheBuilder(pf, sleepAfterWhen, verboseMode, transactionalRetryPolicy)
+    new LocalCacheBuilder(pf, sleepAfterWhen, verboseMode, transactionalRetryPolicy, redactionStrategy)
 
   /**
    * Configures the `LocalCacheBuilder` to introduce delays (or "sleep") when specific cache operations
@@ -599,7 +514,7 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
    * @return A new instance of `LocalCacheBuilder`
    */
   def sleepingAfter(pf: PartialFunction[CacheOperation[K, V], FiniteDuration]): LocalCacheBuilder[F, K, V] =
-    new LocalCacheBuilder(explodeWhen, pf, verboseMode, transactionalRetryPolicy)
+    new LocalCacheBuilder(explodeWhen, pf, verboseMode, transactionalRetryPolicy, redactionStrategy)
 
   /**
    * Configures the `LocalCacheBuilder` to enable verbose mode, which may include
@@ -608,7 +523,7 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
    * @return A new instance of `LocalCacheBuilder` with verbose mode enabled.
    */
   def verbose(): LocalCacheBuilder[F, K, V] =
-    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode = true, transactionalRetryPolicy)
+    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode = true, transactionalRetryPolicy, redactionStrategy)
 
   /**
    * Configures the `LocalCacheBuilder` to enable or disable verbose logging.
@@ -618,14 +533,14 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
    * @return A new instance of `LocalCacheBuilder` configured with the specified verbose logging mode.
    */
   def withVerbose(b: Boolean): LocalCacheBuilder[F, K, V] =
-    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode = b, transactionalRetryPolicy)
+    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode = b, transactionalRetryPolicy, redactionStrategy)
 
   /**
    * Configures the `LocalCacheBuilder` to use a stateful transactional retry policy.
    * This method allows for customization of the retry behavior by supplying a transformation
    * from one state transition to another in the context of a `StateT` monad.
    *
-   * For a simpler version that doesn't have access to the [[InstanceState]], see [[withTransactionalRetryPolicy]]
+   * For a simpler version that doesn't have access to the [[LocalCache.InstanceState]], see [[withTransactionalRetryPolicy]]
    * @param trp A transformation function that maps one stateful computation to another
    *            within the `StateT` monad. This allows you to specify how state transitions
    *            and retries should be handled in a transactional manner.
@@ -634,7 +549,7 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
    * @see [[withTransactionalRetryPolicy]]
    */
   def withStatefulTransactionalRetryPolicy(trp: StateT[F, InstanceState[K, V], *] ~> StateT[F, InstanceState[K, V], *]): LocalCacheBuilder[F, K, V] =
-    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode, trp)
+    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode, trp, redactionStrategy)
 
   /**
    * Configures the `LocalCacheBuilder` to use a transactional retry policy.
@@ -658,24 +573,32 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
         fa.transformF(fk(_))
     }
 
-    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode, trp)
+    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode, trp, redactionStrategy)
   }
+
+  /**
+   * Configures how the cache's spans record values, as `RedisCache.apply` does.
+   * Without this, values are recorded under [[RedactionStrategy.OptIn]].
+   *
+   * @param s whether spans record values as their `ToAnyValue` renders them or as `?`
+   * @return A new instance of `LocalCacheBuilder` configured with the given redaction strategy.
+   */
+  def withRedactionStrategy(s: RedactionStrategy): LocalCacheBuilder[F, K, V] =
+    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode, transactionalRetryPolicy, s)
 
   /**
    * Builds and initializes a `LocalCachePool` resource based on the current configuration
    * of the `LocalCacheBuilder`. This method finalizes the cache construction process
    * by combining various configurations like exception handling, sleep policies, verbose mode,
-   * and transactional retry policies.
+   * transactional retry policies, and redaction.
    *
    * @param F   An implicit instance of `Temporal[F]`, providing the capability to work with temporal effects.
    * @param C   An implicit instance of `Console[F]`, enabling console input and output operations.
-   * @param T   An implicit instance of `Trace[F]`, allowing tracing capabilities for diagnostics.
-   * @param KE  An implicit instance of `KeyEncoder[K]`, used to encode cache keys of type `K`.
+   * @param TP  An implicit instance of `TracerProvider[F]`, from which the cache's spans come.
    * @param O   An implicit instance of `Ordering[K]`, providing a comparison mechanism for keys of type `K`.
-   * @param KTV An implicit instance of `TraceableValue[K]`, allowing tracing for cache keys of type `K`.
-   * @param VE  An implicit instance of `Encoder[V]`, used to encode cache values of type `V`.
+   * @param KTV An implicit instance of `ToAnyValue[K]`, rendering cache keys of type `K` in spans.
    * @param VEq An implicit instance of `Eq[V]`, supplying equality comparison for cache values of type `V`.
-   * @param VTV An implicit instance of `TraceableValue[V]`, allowing tracing for cache values of type `V`.
+   * @param VTV An implicit instance of `ToAnyValue[V]`, rendering cache values of type `V` in spans.
    * @param Mk  An implicit instance of `Ref.Make`, which facilitates the creation of `Ref` for state management
    *            in the context of `StateT` monad.
    * @return A `Resource[F, LocalCachePool[F, K, V]]`, which represents the initialized local cache pool
@@ -685,13 +608,11 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
            (implicit
             F: Temporal[F],
             C: Console[F],
-            T: Trace[F],
-            KE: KeyEncoder[K],
+            TP: TracerProvider[F],
             O: Ordering[K],
-            KTV: TraceableValue[K],
-            VE: Encoder[V],
+            KTV: ToAnyValue[K],
             VEq: Eq[V],
-            VTV: TraceableValue[V],
+            VTV: ToAnyValue[V],
             Mk: Ref.Make[StateT[F, InstanceState[K, V], *]]): Resource[F, LocalCachePool[F, K, V]] =
-    LocalCache(explodeWhen, sleepAfterWhen, verboseMode, transactionalRetryPolicy)
+    LocalCache(explodeWhen, sleepAfterWhen, verboseMode, transactionalRetryPolicy, redactionStrategy)
 }

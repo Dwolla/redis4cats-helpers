@@ -9,10 +9,10 @@ ThisBuild / developers := List(
 )
 
 val Scala3 = "3.3.8"
-ThisBuild / crossScalaVersions := Seq(Scala3, "2.13.18", "2.12.21")
+ThisBuild / crossScalaVersions := Seq(Scala3, "2.13.18")
 ThisBuild / scalaVersion := (ThisBuild / crossScalaVersions).value.head // the default Scala
 ThisBuild / githubWorkflowJavaVersions := Seq(JavaSpec.temurin("17"))
-ThisBuild / githubWorkflowScalaVersions := Seq("3", "2.13", "2.12")
+ThisBuild / githubWorkflowScalaVersions := Seq("3", "2.13")
 ThisBuild / tlJdkRelease := Some(8)
 ThisBuild / tlCiReleaseBranches := Seq("main")
 ThisBuild / mergifyStewardConfig ~= { _.map {
@@ -34,16 +34,19 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
       Seq(
         "dev.profunktor" %% "redis4cats-effects" % "2.0.5",
         "org.typelevel" %% "keypool" % "0.4.11",
-        "org.tpolecat" %% "natchez-core" % "0.3.10",
+        "org.typelevel" %% "otel4s-core-trace" % "1.2.0",
+        "org.typelevel" %% "otel4s-semconv" % "1.2.0",
+        "com.dwolla" %% "otel4s-tagless" % "0.2.8",
         "io.circe" %% "circe-core" % "0.14.16",
-        "io.circe" %% "circe-literal" % "0.14.16",
         "org.typelevel" %% "cats-tagless-core" % "0.16.5",
         "org.typelevel" %% "scalac-compat-annotation" % "0.1.4",
-        "org.typelevel" %% "scalac-compat-features" % "0.1.5",
         "org.typelevel" %% "munit-cats-effect" % "2.2.1" % Test,
         "org.scalameta" %% "munit-scalacheck" % "1.3.1" % Test,
         "org.typelevel" %% "scalacheck-effect-munit" % "2.1.0" % Test,
         "com.dimafeng" %% "testcontainers-scala-core" % "0.44.1" % Test,
+        "org.typelevel" %% "otel4s-oteljava-trace-testkit" % "1.2.0" % Test,
+        // AttributeConverters, to decode a recorded span's attributes into the otel4s model
+        "org.typelevel" %% "otel4s-oteljava-common" % "1.2.0" % Test,
         "org.slf4j" % "slf4j-simple" % "1.7.36" % Test,
       ) ++ Seq(
         "org.typelevel" %% "cats-tagless-macros" % "0.16.5",
