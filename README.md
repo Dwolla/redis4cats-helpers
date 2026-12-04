@@ -5,6 +5,11 @@ Helpers for [redis4cats](https://redis4cats.profunktor.dev/), published for Scal
 - `redis4cats-transactional-updates` provides `RedisCache`, a small cache algebra that adds compare-and-set `updateExisting` and `deleteExisting` operations (using the Redis `WATCH`/`MULTI`/`EXEC` transaction API) and records OpenTelemetry spans and metrics through [otel4s](https://typelevel.org/otel4s/).
 - `redis4cats-localcache` provides `LocalCache`, an in-memory fake of the same algebra for tests, built on Cats Effect.
 
+```scala
+libraryDependencies += "com.dwolla" %% "redis4cats-transactional-updates" % "0.1.0"
+libraryDependencies += "com.dwolla" %% "redis4cats-localcache" % "0.1.0" % Test
+```
+
 ## `RedisCache`
 
 ```scala
@@ -59,7 +64,7 @@ Both constructors have an overload that takes a `RedactionStrategy` as the last 
 
 ### Newtypes and redaction
 
-Keys and values appear in spans through their `ToAnyValue` instances (from [otel4s-tagless](https://github.com/Dwolla/otel4s-tagless)), so a type decides how it is recorded. Use redis4cats' `Codecs.derive` to store a newtype, and give the newtype a `ToAnyValue` that hides anything sensitive:
+Keys and values appear in spans through their `ToAnyValue` instances (from [otel4s-tagless](https://github.com/Dwolla/natchez-tagless)), so a type decides how it is recorded. Use redis4cats' `Codecs.derive` to store a newtype, and give the newtype a `ToAnyValue` that hides anything sensitive:
 
 ```scala
 import com.dwolla.tracing.otel4s.ToAnyValue
@@ -128,7 +133,7 @@ The attempts counter counts every attempt of a compare-and-set, so an operation 
 
 `updateExisting` and `deleteExisting` fail in `F` in these cases:
 
-- `RedisCache.UpdateOrDeleteExistingRedisValueException` when the key holds a different value than `existing`, or when it is missing or expired (`obtained` is `None`). It exposes `operation`, `key`, `expected`, and `obtained`.
+- `RedisCache.UpdateOrDeleteExistingRedisValueException` when the key holds a different value than `existing`, or when it is missing or expired (`obtained` is `None`). It exposes `operation`, `key`, `expected`, and `obtained`. A cache adapted with `contramapKey` or `imapValue` raises the exception with the core cache's key and value types: `key`, `expected`, and `obtained` are not the adapted `K2` or `V2`.
 - `TransactionDiscarded` (from redis4cats) when Redis discards the transaction because another writer touched the key between the read and `EXEC`. It escapes unless the retry policy retries it.
 - `IllegalArgumentException` from `updateExisting` when `expiresIn` is under one millisecond.
 
@@ -201,11 +206,30 @@ Two caveats:
 An application that hasn't moved to otel4s can still use `RedisCache`. Pass `TracerProvider.noop` and `MeterProvider.noop` so the cache emits nothing of its own, then add tracing from outside with [natchez-tagless](https://github.com/Dwolla/natchez-tagless)' `traceWithInputsAndOutputs`:
 
 ```scala
+import cats.arrow.FunctionK
+import cats.effect.*
+import cats.syntax.all.*
+import com.dwolla.redis.{RedactionStrategy, RedisCache}
 import com.dwolla.tracing.syntax.*
+import dev.profunktor.redis4cats.RedisCommands
+import natchez.Trace
+import org.typelevel.keypool.KeyPool
+import org.typelevel.otel4s.metrics.MeterProvider
+import org.typelevel.otel4s.trace.TracerProvider
 
-val traced: RedisCache[IO, String, String] = cache.traceWithInputsAndOutputs
+def tracedCache(pool: KeyPool[IO, Unit, RedisCommands[IO, String, String]])
+               (implicit trace: Trace[IO]): IO[RedisCache[IO, String, String]] = {
+  implicit val tp: TracerProvider[IO] = TracerProvider.noop
+  implicit val mp: MeterProvider[IO] = MeterProvider.noop
+
+  RedisCache
+    .fromPool(pool, FunctionK.id[IO], RedactionStrategy.All)
+    .map(_.traceWithInputsAndOutputs)
+}
 ```
 
-That needs a natchez `Trace[IO]` in scope, and a `TraceableValue` for each type the `RedisCache` aspect records: `K`, `V`, `FiniteDuration`, and `SetArgs` for the inputs, and `V`, `Boolean`, `Long`, `Unit`, and `Option[V]` for the outputs. `RedisCache` supplies the `Aspect` itself. A redacting `TraceableValue[V]` keeps values out of the spans while the key stays.
+That needs a natchez `Trace[IO]` in scope, and a `TraceableValue` for each type the `RedisCache` aspect records: `K`, `V`, `FiniteDuration`, and `SetArgs` for the inputs, and `V`, `Boolean`, `Long`, `Unit`, and `Option[V]` for the outputs. `RedisCache` supplies the `Aspect` itself. A redacting `TraceableValue[V]` keeps values out of the natchez spans while the key stays.
+
+The no-op providers silence the cache's own telemetry, but not its failure report. `UpdateOrDeleteExistingRedisValueException.getMessage` always renders the key and values through their `ToAnyValue` instances and the `RedactionStrategy`, whatever providers the cache has, and natchez records that message on its span. Under the default `RedactionStrategy.OptIn` the message contains the raw expected and found values. To keep values out of it, pass `RedactionStrategy.All` (the three-argument `fromPool`, as above) or give `V` a redacting `ToAnyValue`.
 
 Once the application moves to otel4s, remove the `traceWithInputsAndOutputs` call and pass real providers. Don't do both: a cache that traces itself and is also wrapped would produce two spans for each operation.
