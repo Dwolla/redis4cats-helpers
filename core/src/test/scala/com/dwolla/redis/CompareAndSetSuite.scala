@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import com.dwolla.redis.RedisCache.UpdateOrDeleteExistingRedisValueException
 import dev.profunktor.redis4cats.effects.{SetArg, SetArgs}
 import dev.profunktor.redis4cats.tx.TransactionDiscarded
-import munit.{Assertions, CatsEffectSuite, Location, ScalaCheckEffectSuite, TestOptions}
+import munit.{Assertions, CatsEffectSuite, Location, ScalaCheckEffectSuite}
 import org.scalacheck.Gen
 import org.scalacheck.effect.PropF.forAllNoShrinkF
 import org.scalacheck.rng.Seed
@@ -26,17 +26,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
   /** An empty store, released when the test or property iteration finishes. */
   def freshStore: Resource[IO, CompareAndSetStore]
 
-  /**
-   * Names of contract tests this store is known to fail. They run as munit
-   * `.fail` tests, so the suite stays green while documenting the bug, and
-   * goes red once the bug is fixed.
-   */
-  protected def knownFailures: Set[String] = Set.empty
-
   override protected def scalaCheckInitialSeed: String = FixedSeed.toBase64
-
-  private def contractTest(name: String)(body: => Any)(implicit loc: Location): Unit =
-    test(if (knownFailures.contains(name)) name.fail else TestOptions(name))(body)
 
   private def withFreshStore(f: CompareAndSetStore => IO[Unit]): IO[Unit] =
     freshStore.use(f)
@@ -54,7 +44,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
       }
     }
 
-  contractTest("set then get round-trips arbitrary keys and values") {
+  test("set then get round-trips arbitrary keys and values") {
     forAllNoShrinkF(entryGen) { entry =>
       withFreshStore { store =>
         put(store, entry) >>
@@ -63,7 +53,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("updateExisting replaces the value and sets the TTL to expiresIn when the current value matches") {
+  test("updateExisting replaces the value and sets the TTL to expiresIn when the current value matches") {
     forAllNoShrinkF(entryGen, valueGen, expiresInGen) { (entry, newValue, expiresIn) =>
       withFreshStore { store =>
         for {
@@ -79,7 +69,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("updateExisting fails and leaves the value and TTL untouched when the current value differs") {
+  test("updateExisting fails and leaves the value and TTL untouched when the current value differs") {
     forAllNoShrinkF(entryGen, valueGen, valueGen, expiresInGen) { (entry, expectedValue, newValue, expiresIn) =>
       val mismatchedExpectation = differentFrom(entry.value)(expectedValue)
       withFreshStore { store =>
@@ -96,7 +86,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("updateExisting on a missing key fails with obtained = None and does not create the key") {
+  test("updateExisting on a missing key fails with obtained = None and does not create the key") {
     forAllNoShrinkF(keyGen, valueGen, valueGen, expiresInGen) { (key, expectedValue, newValue, expiresIn) =>
       withFreshStore { store =>
         for {
@@ -110,7 +100,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("deleteExisting removes the key when the current value matches") {
+  test("deleteExisting removes the key when the current value matches") {
     forAllNoShrinkF(entryGen) { entry =>
       withFreshStore { store =>
         put(store, entry) >>
@@ -120,7 +110,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("deleteExisting fails and leaves the value and TTL untouched when the current value differs") {
+  test("deleteExisting fails and leaves the value and TTL untouched when the current value differs") {
     forAllNoShrinkF(entryGen, valueGen) { (entry, expectedValue) =>
       val mismatchedExpectation = differentFrom(entry.value)(expectedValue)
       withFreshStore { store =>
@@ -137,7 +127,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("deleteExisting on a missing key fails with obtained = None") {
+  test("deleteExisting on a missing key fails with obtained = None") {
     forAllNoShrinkF(keyGen, valueGen) { (key, expectedValue) =>
       withFreshStore { store =>
         store.cache.deleteExisting(key, expectedValue).attempt
@@ -146,7 +136,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("updateExisting on one key leaves every other key's value and TTL untouched") {
+  test("updateExisting on one key leaves every other key's value and TTL untouched") {
     forAllNoShrinkF(entryGen, entryGen, valueGen, expiresInGen) { (target, bystanderCandidate, newValue, expiresIn) =>
       val bystander = bystanderCandidate.copy(key = differentFrom(target.key)(bystanderCandidate.key))
       withFreshStore { store =>
@@ -161,7 +151,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("deleteExisting on one key leaves every other key's value and TTL untouched") {
+  test("deleteExisting on one key leaves every other key's value and TTL untouched") {
     forAllNoShrinkF(entryGen, entryGen) { (target, bystanderCandidate) =>
       val bystander = bystanderCandidate.copy(key = differentFrom(target.key)(bystanderCandidate.key))
       withFreshStore { store =>
@@ -176,7 +166,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest(ConsecutiveOperationsOnOneKey) {
+  test(ConsecutiveOperationsOnOneKey) {
     forAllNoShrinkF(entryGen, valueGen, expiresInGen) { (entry, secondValueCandidate, expiresIn) =>
       val secondValue = differentFrom(entry.value)(secondValueCandidate)
       withFreshStore { store =>
@@ -191,7 +181,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest(DeleteExistingThenOperationOnAnotherKey) {
+  test(DeleteExistingThenOperationOnAnotherKey) {
     forAllNoShrinkF(entryGen, entryGen, valueGen, expiresInGen) { (deleted, otherCandidate, newValue, expiresIn) =>
       val other = otherCandidate.copy(key = differentFrom(deleted.key)(otherCandidate.key))
       withFreshStore { store =>
@@ -206,7 +196,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("set, deleteExisting, set, then updateExisting on the same key through one client all succeed") {
+  test("set, deleteExisting, set, then updateExisting on the same key through one client all succeed") {
     forAllNoShrinkF(entryGen, valueGen, valueGen, expiresInGen) { (entry, resetValueCandidate, updatedValueCandidate, expiresIn) =>
       val resetValue = differentFrom(entry.value)(resetValueCandidate)
       val updatedValue = differentFrom(resetValue)(updatedValueCandidate)
@@ -222,7 +212,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("updateExisting to the value already held is idempotent") {
+  test("updateExisting to the value already held is idempotent") {
     forAllNoShrinkF(entryGen, expiresInGen, Gen.choose(2, 5)) { (entry, expiresIn, repetitions) =>
       withFreshStore { store =>
         put(store, entry) >>
@@ -232,7 +222,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("replaying a successful updateExisting is rejected rather than re-applied") {
+  test("replaying a successful updateExisting is rejected rather than re-applied") {
     forAllNoShrinkF(entryGen, valueGen, expiresInGen) { (entry, newValueCandidate, expiresIn) =>
       val newValue = differentFrom(entry.value)(newValueCandidate)
       def update(store: CompareAndSetStore): IO[Unit] =
@@ -252,7 +242,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("replaying a successful deleteExisting is rejected because the key is now missing") {
+  test("replaying a successful deleteExisting is rejected because the key is now missing") {
     forAllNoShrinkF(entryGen) { entry =>
       withFreshStore { store =>
         for {
@@ -264,7 +254,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("updateExisting treats an expired key as missing and does not resurrect it") {
+  test("updateExisting treats an expired key as missing and does not resurrect it") {
     val key = "expiring"
     withFreshStore { store =>
       for {
@@ -279,7 +269,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest("updateExisting with expiresIn under 1 millisecond raises IllegalArgumentException and leaves value and TTL untouched") {
+  test("updateExisting with expiresIn under 1 millisecond raises IllegalArgumentException and leaves value and TTL untouched") {
     forAllNoShrinkF(entryGen, valueGen, subMillisecondExpiresInGen) { (entry, newValue, expiresIn) =>
       withFreshStore { store =>
         for {
@@ -295,7 +285,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest(s"exactly one of $Contenders concurrent updateExisting calls with the same expected value wins, in each of $Rounds rounds") {
+  test(s"exactly one of $Contenders concurrent updateExisting calls with the same expected value wins, in each of $Rounds rounds") {
     (1 to Rounds).toList.traverse_ { round =>
       withFreshStore { store =>
         for {
@@ -312,7 +302,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest(s"exactly one of $Contenders concurrent deleteExisting calls with the same expected value wins, in each of $Rounds rounds") {
+  test(s"exactly one of $Contenders concurrent deleteExisting calls with the same expected value wins, in each of $Rounds rounds") {
     (1 to Rounds).toList.traverse_ { round =>
       withFreshStore { store =>
         for {
@@ -329,7 +319,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     }
   }
 
-  contractTest(s"exactly one of $Contenders concurrent mixed updateExisting/deleteExisting calls wins, in each of $Rounds rounds") {
+  test(s"exactly one of $Contenders concurrent mixed updateExisting/deleteExisting calls wins, in each of $Rounds rounds") {
     (1 to Rounds).toList.traverse_ { round =>
       withFreshStore { store =>
         for {
