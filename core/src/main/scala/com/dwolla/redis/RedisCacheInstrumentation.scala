@@ -45,7 +45,7 @@ private[redis] trait CompareAndSetObserver[F[_]] { outer =>
  * with its key and values rendered by [[RecordedValues]].
  */
 private[redis] final class RedisCacheInstrumentation[F[_] : MonadCancelThrow, K, V](tracer: Tracer[F],
-                                                                                     values: RecordedValues[K, V]) {
+                                                                                     val values: RecordedValues[K, V]) {
   import RedisCacheInstrumentation.*
 
   /** Adds an event for each compare-and-set attempt to the span of the operation making it. */

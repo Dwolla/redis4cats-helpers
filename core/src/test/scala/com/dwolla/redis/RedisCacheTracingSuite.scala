@@ -127,6 +127,35 @@ class RedisCacheTracingSuite extends CatsEffectSuite with ScalaCheckEffectSuite 
     }
   }
 
+  test("under All, a rejected updateExisting leaks no raw value into its span, its exception event, or the exception message, and still shows the key") {
+    val key = "key-under-redaction-mismatch"
+    forAllNoShrinkF(alphanumericValueGen, alphanumericValueGen, alphanumericValueGen) { (stored, expected, replacement) =>
+      for {
+        _ <- flushAll
+        rejection <- Deferred[IO, Throwable]
+        spans <- spansFrom { implicit tracerProvider =>
+          stringCache(RedactionStrategy.All).flatMap { cache =>
+            cache.set(key, stored, SetArgs(None, None)) >>
+              cache.updateExisting(key, expected)(replacement, 1.minute).attempt.flatMap {
+                case Left(e) => rejection.complete(e).void
+                case Right(()) => IO(fail("expected the update to be rejected"))
+              }
+          }
+        }
+        exception <- rejection.get
+      } yield {
+        val rejected = spans.find(_.getName == "updateExisting").getOrElse(fail(s"no updateExisting span in ${spans.map(_.getName)}"))
+        assert(eventNames(rejected).contains("exception"), clue(eventNames(rejected)))
+        val rawValues = List(stored, expected, replacement).distinct
+        (exception.getMessage :: recordedText(rejected)).foreach { text =>
+          rawValues.foreach(raw => assert(!text.contains(raw), clue((text, raw))))
+        }
+        assertEquals(anyValueOf(rejected, "com.dwolla.redis.key"), AnyValue.string(key).some)
+        assert(exception.getMessage.contains(key), clue(exception.getMessage))
+      }
+    }
+  }
+
   test("get records found=false and no value attribute for a missing key") {
     for {
       _ <- flushAll

@@ -290,7 +290,7 @@ object LocalCache {
 
               val txInstance = LocalRedisTransactions[F, K, V](verboseMode)
               val tx: TransactionalRedisCommandsAlgebra[StF, K, V] =
-                TransactionalRedisCommandsAlgebra(core, txInstance, transactionalRetryPolicy, instrumentation.compareAndSetObserver.mapK(StateT.liftK[F, InstanceState[K, V]]))
+                TransactionalRedisCommandsAlgebra(core, txInstance, transactionalRetryPolicy, instrumentation.compareAndSetObserver.mapK(StateT.liftK[F, InstanceState[K, V]]), instrumentation.values)
 
               val impl = new RedisCache.RedisCacheImpl(core, tx)
                   .mapK(new MaterializeStateTransitionsUsingAtomicCell(cacheStateCell, instanceWatchesCell))

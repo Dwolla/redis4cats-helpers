@@ -22,13 +22,15 @@ object TransactionalRedisCommandsAlgebra {
                                                           txCommands: HighLevelTx[F] & Watcher[F, K],
                                                           transactionalRetryPolicy: F ~> F,
                                                           compareAndSetObserver: CompareAndSetObserver[F],
+                                                          values: RecordedValues[K, V],
                                                          ): TransactionalRedisCommandsAlgebra[F, K, V] =
-    new TransactionalRedisCommandsAlgebraImpl(coreCommands, txCommands, transactionalRetryPolicy, compareAndSetObserver)
+    new TransactionalRedisCommandsAlgebraImpl(coreCommands, txCommands, transactionalRetryPolicy, compareAndSetObserver, values)
 
   private class TransactionalRedisCommandsAlgebraImpl[F[_] : MonadCancelThrow, K, V](coreCommands: RedisCore[F, K, V],
                                                                                      txCommands: HighLevelTx[F] & Watcher[F, K],
                                                                                      transactionalRetryPolicy: F ~> F,
                                                                                      compareAndSetObserver: CompareAndSetObserver[F],
+                                                                                     values: RecordedValues[K, V],
                                                                                     ) extends TransactionalRedisCommandsAlgebra[F, K, V] {
     private def executeIfValueIsUnchanged(operation: String, key: K, existing: V)
                                          (operations: List[F[Unit]]): F[Unit] = transactionalRetryPolicy {
@@ -42,7 +44,7 @@ object TransactionalRedisCommandsAlgebra {
             poll {
               for {
                 currentValue <- coreCommands.get(key)
-                _ <- UpdateOrDeleteExistingRedisValueException(key, existing, currentValue).raiseError.unlessA(currentValue.contains(existing))
+                _ <- UpdateOrDeleteExistingRedisValueException(operation, key, existing, currentValue, values).raiseError.unlessA(currentValue.contains(existing))
                 _ <- txCommands.transact_(operations)
               } yield ()
             }.onCancel(txCommands.unwatch)

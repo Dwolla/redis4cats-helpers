@@ -31,4 +31,9 @@ class RecordedValuesSuite extends FunSuite {
     ))
     assertEquals(optIn.text(structured), """{"name":"a \"quoted\" name","tags":[1,false,null]}""")
   }
+
+  test("text renders a top-level byte array as a JSON string of otel4s's own rendering and an empty value as null") {
+    assertEquals(optIn.text(AnyValue.bytes(Array[Byte](1, 2, 3))), "\"ByteArrayValue(AQID)\"")
+    assertEquals(optIn.text(AnyValue.empty), "null")
+  }
 }

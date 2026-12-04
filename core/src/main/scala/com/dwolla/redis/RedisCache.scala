@@ -28,6 +28,13 @@ trait RedisCache[F[_], K, V] { outer =>
   /**
    * Updates a key's value in the cache if the current value matches the expected value.
    *
+   * The key's TTL is replaced by `expiresIn`, not preserved.
+   *
+   * Fails with [[RedisCache.UpdateOrDeleteExistingRedisValueException]] when the key holds a different
+   * value, or when it is missing or expired (`obtained = None`). Redis discarding the transaction
+   * because another writer touched the key first surfaces as `TransactionDiscarded`, which escapes
+   * unless the retry policy given to the cache retries it.
+   *
    * @param key       The key associated with the value to be updated
    * @param existing  The value that the key must currently hold in order to be successfully updated
    * @param newValue  The new value to replace the existing value
@@ -40,6 +47,13 @@ trait RedisCache[F[_], K, V] { outer =>
 
   /**
    * Deletes an existing key-value pair from the cache if the current value matches the expected value.
+   *
+   * Not idempotent: once the key is deleted, repeating the call fails because the key is missing.
+   *
+   * Fails with [[RedisCache.UpdateOrDeleteExistingRedisValueException]] when the key holds a different
+   * value, or when it is missing or expired (`obtained = None`). Redis discarding the transaction
+   * because another writer touched the key first surfaces as `TransactionDiscarded`, which escapes
+   * unless the retry policy given to the cache retries it.
    *
    * @param key      The key associated with the value to be deleted
    * @param existing The value that the key must currently hold for deletion to proceed
@@ -176,7 +190,7 @@ object RedisCache extends RedisCachePlatform {
     RedisCacheInstrumentation[F, K, V](redactionStrategy).map { instrumentation =>
       instrumentation.instrument(connections.map { connection =>
         val core = RedisCore(connection)
-        val tx = TransactionalRedisCommandsAlgebra(core, connection, transactionalRetryPolicy, instrumentation.compareAndSetObserver)
+        val tx = TransactionalRedisCommandsAlgebra(core, connection, transactionalRetryPolicy, instrumentation.compareAndSetObserver, instrumentation.values)
         new RedisCacheImpl(core, tx)
       })
     }
@@ -248,7 +262,54 @@ object RedisCache extends RedisCachePlatform {
       tx.deleteExisting(key, existing)
   }
 
-  case class UpdateOrDeleteExistingRedisValueException[K, V](key: K, expected: V, obtained: Option[V])
-    extends RuntimeException(s"Cache contained unexpected value: expected «$expected» but found «$obtained»")
+  /**
+   * Raised by a compare-and-set that found a value other than the one it
+   * expected, or no value because the key is missing or expired. Its message
+   * is a report in the style of Skunk's errors, with keys and values rendered
+   * as the cache records them in its spans, so a [[RedactionStrategy]] that
+   * hides values from spans hides them here too.
+   *
+   * @param operation the compare-and-set that was rejected, `updateExisting` or `deleteExisting`
+   * @param key       the key that was watched
+   * @param expected  the value the caller expected the key to hold
+   * @param obtained  the value the key held instead, or `None` when it was missing or expired
+   */
+  final class UpdateOrDeleteExistingRedisValueException[K, V] private[redis] (val operation: String,
+                                                                              val key: K,
+                                                                              val expected: V,
+                                                                              val obtained: Option[V],
+                                                                              report: String)
+    extends RuntimeException(report)
       with NoStackTrace
+
+  private[redis] object UpdateOrDeleteExistingRedisValueException {
+    private val Flame = "🔥"
+    private val LabelWidth = 12
+
+    def apply[K, V](operation: String, key: K, expected: V, obtained: Option[V], values: RecordedValues[K, V]): UpdateOrDeleteExistingRedisValueException[K, V] = {
+      val problem = s"$operation found a different value than expected"
+
+      def field(label: String, rendered: String): List[String] = {
+        val lines = rendered.split("\n", -1).toList
+        val first = s"$Flame${" " * (LabelWidth - label.length)}$label ${lines.head}"
+        first :: lines.tail.map(line => s"$Flame${" " * (LabelWidth + 1)}$line")
+      }
+
+      val report = List(
+        List(Flame),
+        List(s"$Flame  Compare-and-set rejected by redis4cats-helpers"),
+        List(Flame),
+        field("Problem:", problem),
+        field("Key:", values.text(values.key(key))),
+        field("Expected:", values.text(values.value(expected))),
+        field("Found:", obtained.fold("(no value: missing or expired)")(found => values.text(values.value(found)))),
+        field("Hint:", "another writer changed or deleted this key after it was read. Re-read it before deciding to retry."),
+        List(Flame),
+        List(""),
+        List(s"${classOf[UpdateOrDeleteExistingRedisValueException[?, ?]].getName}: $problem"),
+      ).flatten.mkString("\n")
+
+      new UpdateOrDeleteExistingRedisValueException(operation, key, expected, obtained, report)
+    }
+  }
 }

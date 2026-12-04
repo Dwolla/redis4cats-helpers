@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import com.dwolla.redis.RedisCache.UpdateOrDeleteExistingRedisValueException
 import dev.profunktor.redis4cats.effects.{SetArg, SetArgs}
 import dev.profunktor.redis4cats.tx.TransactionDiscarded
-import munit.{CatsEffectSuite, Location, ScalaCheckEffectSuite, TestOptions}
+import munit.{Assertions, CatsEffectSuite, Location, ScalaCheckEffectSuite, TestOptions}
 import org.scalacheck.Gen
 import org.scalacheck.effect.PropF.forAllNoShrinkF
 import org.scalacheck.rng.Seed
@@ -89,7 +89,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
           stored <- store.cache.get(entry.key)
           _ <- assertTtlUnchanged(store, entry)
         } yield {
-          assertEquals(outcome, Left(UpdateOrDeleteExistingRedisValueException(entry.key, mismatchedExpectation, entry.value.some)))
+          assertRejected(outcome, "updateExisting", entry.key, mismatchedExpectation, entry.value.some)
           assertEquals(stored, entry.value.some)
         }
       }
@@ -103,7 +103,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
           outcome <- store.cache.updateExisting(key, expectedValue)(newValue, expiresIn).attempt
           stored <- store.cache.get(key)
         } yield {
-          assertEquals(outcome, Left(UpdateOrDeleteExistingRedisValueException(key, expectedValue, none[String])))
+          assertRejected(outcome, "updateExisting", key, expectedValue, none[String])
           assertEquals(stored, None)
         }
       }
@@ -130,7 +130,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
           stored <- store.cache.get(entry.key)
           _ <- assertTtlUnchanged(store, entry)
         } yield {
-          assertEquals(outcome, Left(UpdateOrDeleteExistingRedisValueException(entry.key, mismatchedExpectation, entry.value.some)))
+          assertRejected(outcome, "deleteExisting", entry.key, mismatchedExpectation, entry.value.some)
           assertEquals(stored, entry.value.some)
         }
       }
@@ -141,7 +141,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
     forAllNoShrinkF(keyGen, valueGen) { (key, expectedValue) =>
       withFreshStore { store =>
         store.cache.deleteExisting(key, expectedValue).attempt
-          .map(assertEquals(_, Left(UpdateOrDeleteExistingRedisValueException(key, expectedValue, none[String]))))
+          .map(assertRejected(_, "deleteExisting", key, expectedValue, none[String]))
       }
     }
   }
@@ -245,7 +245,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
           replay <- update(store).attempt
           stored <- store.cache.get(entry.key)
         } yield {
-          assertEquals(replay, Left(UpdateOrDeleteExistingRedisValueException(entry.key, entry.value, newValue.some)))
+          assertRejected(replay, "updateExisting", entry.key, entry.value, newValue.some)
           assertEquals(stored, newValue.some)
         }
       }
@@ -259,7 +259,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
           _ <- put(store, entry)
           _ <- store.cache.deleteExisting(entry.key, entry.value)
           replay <- store.cache.deleteExisting(entry.key, entry.value).attempt
-        } yield assertEquals(replay, Left(UpdateOrDeleteExistingRedisValueException(entry.key, entry.value, none[String])))
+        } yield assertRejected(replay, "deleteExisting", entry.key, entry.value, none[String])
       }
     }
   }
@@ -273,7 +273,7 @@ abstract class CompareAndSetSuite extends CatsEffectSuite with ScalaCheckEffectS
         outcome <- store.cache.updateExisting(key, "original")("replacement", 1.minute).attempt
         stored <- store.cache.get(key)
       } yield {
-        assertEquals(outcome, Left(UpdateOrDeleteExistingRedisValueException(key, "original", none[String])))
+        assertRejected(outcome, "updateExisting", key, "original", none[String])
         assertEquals(stored, None)
       }
     }
@@ -434,6 +434,16 @@ object CompareAndSetSuite {
   /** `candidate`, adjusted if necessary so that it differs from `other`. */
   def differentFrom(other: String)(candidate: String): String =
     if (candidate == other) candidate + "≠" else candidate
+
+  /** Asserts that `outcome` is the rejection of `operation` for `key`, which expected `expected` and found `obtained`. */
+  def assertRejected[K, V](outcome: Either[Throwable, ?], operation: String, key: K, expected: V, obtained: Option[V])
+                          (implicit loc: Location): Unit =
+    outcome match {
+      case Left(rejection: UpdateOrDeleteExistingRedisValueException[?, ?]) =>
+        Assertions.assertEquals[Any, Any]((rejection.operation, rejection.key, rejection.expected, rejection.obtained), (operation, key, expected, obtained))
+      case other =>
+        Assertions.fail(s"expected a rejection of $operation but got $other")
+    }
 
   def isCompareAndSetRejection(t: Throwable): Boolean = t match {
     case _: UpdateOrDeleteExistingRedisValueException[?, ?] => true
