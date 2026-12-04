@@ -11,6 +11,7 @@ import dev.profunktor.redis4cats.effect.Log.NoOp.*
 import dev.profunktor.redis4cats.effects.SetArgs
 import munit.{AnyFixture, CatsEffectSuite}
 
+import java.util.concurrent.TimeoutException
 import scala.concurrent.duration.*
 
 /**
@@ -82,12 +83,21 @@ class ConnectionPerOperationSuite extends CatsEffectSuite {
       .flatMap(Redis[IO].customPooled(_, RedisCodec.Utf8, singleConnection))
       .use { pool =>
         val cache = RedisCache.fromPool(pool, FunctionK.id[IO])
+        // A plain SET between the canceled compare-and-set and the next one makes a
+        // WATCH the canceled one left behind abort the next EXEC with TransactionDiscarded.
+        def cancelThenCompareAndSet(random: Random[IO], iteration: Int): IO[Unit] =
+          for {
+            timeoutMicros <- random.betweenLong(0L, 2.millis.toMicros + 1)
+            timed <- cache.updateExisting(key, "original")("original", 1.minute).timeout(timeoutMicros.micros).attempt
+            _ = assert(timed.fold(_.isInstanceOf[TimeoutException], _ => true), clue((iteration, timed)))
+            _ <- cache.set(key, "original", SetArgs(None, None))
+            next <- cache.updateExisting(key, "original")("original", 1.minute).attempt
+          } yield assertEquals(next, Right(()), clue(iteration))
+
         for {
           random <- Random.scalaUtilRandomSeedLong[IO](CancellationSeed)
           _ <- cache.set(key, "original", SetArgs(None, None))
-          _ <- random.betweenLong(0L, 2.millis.toMicros + 1).flatMap { timeoutMicros =>
-            cache.updateExisting(key, "original")("original", 1.minute).timeout(timeoutMicros.micros).attempt
-          }.replicateA_(CanceledCompareAndSets)
+          _ <- (1 to CanceledCompareAndSets).toList.traverse_(cancelThenCompareAndSet(random, _))
           _ <- cache.updateExisting(key, "original")("replacement", 1.minute)
           stored <- cache.get(key)
         } yield assertEquals(stored, "replacement".some)
