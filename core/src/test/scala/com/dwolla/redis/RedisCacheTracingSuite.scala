@@ -3,6 +3,7 @@ package com.dwolla.redis
 import cats.*
 import cats.arrow.FunctionK
 import cats.effect.*
+import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import com.dwolla.tracing.otel4s.ToAnyValue
 import dev.profunktor.redis4cats.Redis
@@ -221,6 +222,19 @@ class RedisCacheTracingSuite extends CatsEffectSuite with ScalaCheckEffectSuite 
       assertEquals(span.getStatus.getStatusCode, StatusCode.ERROR)
       assertEquals(attributesOf(span).get(ErrorAttributes.ErrorType).map(_.value), classOf[ConnectionUnavailable].getName.some)
       assertEquals(eventNames(span), List("exception"))
+    }
+  }
+
+  test("a canceled operation's span records error.type canceled, as its duration metric does") {
+    TestControl.executeEmbed {
+      spansFrom { implicit tracerProvider =>
+        RedisCache(IO.never[RedisCache.Commands[IO, String, String]].toResource, FunctionK.id[IO])
+          .flatMap(_.get("never-acquired").timeoutTo(10.millis, IO.unit))
+      }
+    }.map { spans =>
+      val span = onlySpan(spans)
+      assertEquals(span.getStatus.getStatusCode, StatusCode.ERROR)
+      assertEquals(attributesOf(span).get(ErrorAttributes.ErrorType).map(_.value), RedisCacheInstrumentation.CanceledErrorType.some)
     }
   }
 

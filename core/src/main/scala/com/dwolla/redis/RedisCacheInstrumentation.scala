@@ -188,11 +188,16 @@ private[redis] object RedisCacheInstrumentation {
   val ConnectionAcquiredEvent = "connection acquired"
   val CompareAndSetAttemptEvent = "compare-and-set attempt"
 
-  /** otel4s's default of recording the exception and an error status, plus the exception's class as `error.type`. */
+  /**
+   * otel4s's default of recording the exception (or the cancelation) and an error status, plus `error.type`:
+   * the exception's class, or [[CanceledErrorType]] for a cancelation.
+   */
   val recordsErrorType: SpanFinalizer.Strategy = {
     val errorType: SpanFinalizer.Strategy = {
       case errored @ Resource.ExitCase.Errored(e) =>
         SpanFinalizer.Strategy.reportAbnormal(errored) |+| SpanFinalizer.addAttribute(ErrorAttributes.ErrorType(e.getClass.getName))
+      case Resource.ExitCase.Canceled =>
+        SpanFinalizer.Strategy.reportAbnormal(Resource.ExitCase.Canceled) |+| SpanFinalizer.addAttribute(ErrorAttributes.ErrorType(CanceledErrorType))
     }
     errorType.orElse(SpanFinalizer.Strategy.reportAbnormal)
   }
