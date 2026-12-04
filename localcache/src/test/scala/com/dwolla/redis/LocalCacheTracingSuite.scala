@@ -1,5 +1,7 @@
 package com.dwolla.redis
 
+import cats.arrow.FunctionK
+import cats.data.StateT
 import cats.effect.*
 import cats.syntax.all.*
 import dev.profunktor.redis4cats.effects.SetArgs
@@ -18,10 +20,43 @@ class LocalCacheTracingSuite extends CatsEffectSuite {
   import RedisCacheTracingSuite.*
 
   private def spansFrom(f: RedisCache[IO, String, String] => IO[Any]): IO[List[SpanData]] =
+    spansFromConfigured(builder => builder)(f)
+
+  private def spansFromConfigured(configure: LocalCacheBuilder[IO, String, String] => LocalCacheBuilder[IO, String, String])
+                                 (f: RedisCache[IO, String, String] => IO[Any]): IO[List[SpanData]] =
     TracesTestkit.inMemory[IO]().use { testkit =>
       implicit val tracerProvider: TracerProvider[IO] = testkit.tracerProvider
-      LocalCacheBuilder[IO, String, String].build().use(pool => f(pool.cache)) >> testkit.finishedSpans
+      configure(LocalCacheBuilder[IO, String, String]).build().use(pool => f(pool.cache)) >> testkit.finishedSpans
     }
+
+  test("withRedactionStrategy(All) records every value as ? and keeps the key, whatever builder calls follow it") {
+    val key = "key-under-redaction"
+    spansFromConfigured { builder =>
+      builder
+        .withRedactionStrategy(RedactionStrategy.All)
+        .explodingWhen(PartialFunction.empty)
+        .sleepingAfter(PartialFunction.empty)
+        .withVerbose(false)
+        .withStatefulTransactionalRetryPolicy(FunctionK.id[StateT[IO, LocalCache.InstanceState[String, String], *]])
+        .withTransactionalRetryPolicy(FunctionK.id[IO])
+    } { cache =>
+      cache.set(key, "original", SetArgs(None, None)) >>
+        cache.get(key) >>
+        cache.updateExisting(key, "original")("updated", 1.minute)
+    }.map { spans =>
+      val redacted = AnyValue.string("?").some
+      assertEquals(spans.map(_.getName), List("set", "get", "updateExisting"))
+      spans.foreach(span => assertEquals(anyValueOf(span, "com.dwolla.redis.key"), AnyValue.string(key).some, clue(span.getName)))
+      spans match {
+        case List(set, get, updateExisting) =>
+          assertEquals(anyValueOf(set, "com.dwolla.redis.value"), redacted)
+          assertEquals(anyValueOf(get, "com.dwolla.redis.value"), redacted)
+          assertEquals(anyValueOf(updateExisting, "com.dwolla.redis.expected_value"), redacted)
+          assertEquals(anyValueOf(updateExisting, "com.dwolla.redis.new_value"), redacted)
+        case other => fail(s"expected set, get and updateExisting spans, got ${other.map(_.getName)}")
+      }
+    }
+  }
 
   test("each operation emits one client span named for the operation, with db.system.name redis and db.operation.name") {
     val key = "one-span-per-operation"
