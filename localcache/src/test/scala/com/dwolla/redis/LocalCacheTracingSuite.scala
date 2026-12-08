@@ -1,7 +1,6 @@
 package com.dwolla.redis
 
 import cats.arrow.FunctionK
-import cats.data.StateT
 import cats.effect.*
 import cats.syntax.all.*
 import dev.profunktor.redis4cats.effects.SetArgs
@@ -40,7 +39,6 @@ class LocalCacheTracingSuite extends CatsEffectSuite {
         .explodingWhen(PartialFunction.empty)
         .sleepingAfter(PartialFunction.empty)
         .withVerbose(false)
-        .withStatefulTransactionalRetryPolicy(FunctionK.id[StateT[IO, LocalCache.InstanceState[String, String], *]])
         .withTransactionalRetryPolicy(FunctionK.id[IO])
     } { cache =>
       cache.set(key, "original", SetArgs(None, None)) >>

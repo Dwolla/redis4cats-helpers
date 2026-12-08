@@ -199,7 +199,7 @@ The builder has these options, each returning a new builder:
 
 - `explodingWhen(pf)` raises the `Throwable` that `pf` returns for each matching `CacheOperation`, in place of running it.
 - `sleepingAfter(pf)` sleeps for the `FiniteDuration` that `pf` returns after each matching `CacheOperation`.
-- `withTransactionalRetryPolicy(fk)` and `withStatefulTransactionalRetryPolicy(trp)` set the compare-and-set retry policy. The default retries `TransactionDiscarded` up to three times with jittered backoff.
+- `withTransactionalRetryPolicy(fk)` sets the compare-and-set retry policy. The default retries `TransactionDiscarded` up to three times with jittered backoff.
 - `withRedactionStrategy(s)` sets the `RedactionStrategy`, as for `RedisCache`.
 - `verbose()` and `withVerbose(b)` print operation details to the console.
 

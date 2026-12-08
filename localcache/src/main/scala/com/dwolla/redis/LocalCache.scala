@@ -122,8 +122,8 @@ object LocalCache {
    * @tparam K the type of keys in the cache
    * @tparam V the type of values in the cache
    */
-  class InstanceState[K, V] private(val cacheState: CacheState[K, V],
-                                    val watches: Watches[K, V]) {
+  private[redis] class InstanceState[K, V] private(val cacheState: CacheState[K, V],
+                                                   val watches: Watches[K, V]) {
     def withCacheState(cs: CacheState[K, V]) = new InstanceState(cs, watches)
     def withWatches(w: Watches[K, V]) = new InstanceState(cacheState, w)
 
@@ -131,7 +131,7 @@ object LocalCache {
       watches -> (cacheState -> a)
   }
 
-  object InstanceState {
+  private[redis] object InstanceState {
     def apply[K, V](cacheState: CacheState[K, V],
                     watches: Watches[K, V]): InstanceState[K, V] =
       new InstanceState(cacheState, watches)
@@ -252,18 +252,18 @@ object LocalCache {
    * The pool's `cache` records the same spans as `RedisCache.apply`.
    *
    * @param explodeWhen         A partial function specifying conditions under which specific cache operations
-   *                            should throw exceptions. Defaults to an empty partial function.
+   *                            should throw exceptions.
    * @param sleepAfterWhen      A partial function specifying conditions under which specific cache operations
-   *                            should introduce delays. Defaults to an empty partial function.
-   * @param verboseMode         A Boolean flag to enable or disable verbose logging. Defaults to `false`.
+   *                            should introduce delays.
+   * @param verboseMode         A Boolean flag to enable or disable verbose logging.
    * @param transactionalRetryPolicy a `FunctionK` that may retry the effect when `TransactionDiscarded` is raised
    * @param redactionStrategy   whether spans record values as their `ToAnyValue` renders them or as `?`
    * @tparam F An effect type that supports `Console`, `Temporal`, `TracerProvider`, and `MeterProvider` type classes.
    * @tparam K The type of keys in the cache, which must have instances for `Ordering` and `ToAnyValue`.
    * @tparam V The type of values in the cache, which must have instances for `Eq` and `ToAnyValue`.
-   * @return An effect that, when evaluated, returns the initialized `Resource[F, LocalCachePool[F, K, V]]`.
+   * @return A `Resource` that initializes the pool and releases it.
    */
-  def apply[
+  private[redis] def apply[
     F[_] : Temporal : Console : TracerProvider : MeterProvider,
     K: Ordering : ToAnyValue,
     V : Eq : ToAnyValue,
@@ -272,8 +272,7 @@ object LocalCache {
     verboseMode: Boolean,
     transactionalRetryPolicy: StateT[F, InstanceState[K, V], *] ~> StateT[F, InstanceState[K, V], *],
     redactionStrategy: RedactionStrategy,
-   )
-   (implicit Mk: Ref.Make[StateT[F, InstanceState[K, V], *]]): Resource[F, LocalCachePool[F, K, V]] =
+   ): Resource[F, LocalCachePool[F, K, V]] =
     (AtomicCell[F].of(Map.empty[K, (V, Option[Instant])]), RedisCacheInstrumentation[F, K, V](redactionStrategy))
       .tupled
       .toResource
@@ -410,8 +409,7 @@ object CacheOperation {
  * @tparam V Type of the value stored in the cache
  * @param verboseMode when true, emit quite a bit of detail about operations to the console. otherwise, be quiet
  */
-class LocalRedisTransactions[F[_] : MonadCancelThrow : Clock : Console, K: Ordering, V: Eq](verboseMode: Boolean)
-                                                                                           (implicit Mk: Ref.Make[StateT[F, InstanceState[K, V], *]])
+private[redis] class LocalRedisTransactions[F[_] : MonadCancelThrow : Ref.Make : Clock : Console, K: Ordering, V: Eq](verboseMode: Boolean)
   extends HighLevelTx[StateT[F, InstanceState[K, V], *]]
     with Watcher[StateT[F, InstanceState[K, V], *], K] {
   private type StF[a] = StateT[F, InstanceState[K, V], a]
@@ -434,10 +432,11 @@ class LocalRedisTransactions[F[_] : MonadCancelThrow : Clock : Console, K: Order
   override def transact[A](fs: TxStore[StateT[F, InstanceState[K, V], *], String, A] => List[StateT[F, InstanceState[K, V], Unit]]): StateT[F, InstanceState[K, V], Map[String, A]] =
     checkWatchesAndThenTransact {
       for {
-        store <- Ref.of[StF, Map[String, A]](Map.empty).map { ref =>
+        store <- StateT.liftF(Ref.of[F, Map[String, A]](Map.empty)).map { ref =>
+          val stateRef = ref.mapK(StateT.liftK[F, InstanceState[K, V]])
           new TxStore[StF, String, A] {
-            def get: StF[Map[String, A]] = ref.get
-            def set(key: String)(v: A): StF[Unit] = ref.update(_.updated(key, v))
+            def get: StF[Map[String, A]] = stateRef.get
+            def set(key: String)(v: A): StF[Unit] = stateRef.update(_.updated(key, v))
           }
         }
         _ <- fs(store).sequence_
@@ -471,9 +470,8 @@ class LocalRedisTransactions[F[_] : MonadCancelThrow : Clock : Console, K: Order
         .guarantee(Console[StF].println("leaving LocalWatcher.unwatch").whenA(verboseMode))
 }
 
-object LocalRedisTransactions {
-  def apply[F[_] : MonadCancelThrow : Clock : Console, K: Ordering, V: Eq](verboseMode: Boolean)
-                                                                         (implicit Mk: Ref.Make[StateT[F, InstanceState[K, V], *]]): HighLevelTx[StateT[F, InstanceState[K, V], *]] & Watcher[StateT[F, InstanceState[K, V], *], K] =
+private[redis] object LocalRedisTransactions {
+  def apply[F[_] : MonadCancelThrow : Ref.Make : Clock : Console, K: Ordering, V: Eq](verboseMode: Boolean): HighLevelTx[StateT[F, InstanceState[K, V], *]] & Watcher[StateT[F, InstanceState[K, V], *], K] =
     new LocalRedisTransactions(verboseMode)
 }
 
@@ -537,35 +535,15 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
     new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode = b, transactionalRetryPolicy, redactionStrategy)
 
   /**
-   * Configures the `LocalCacheBuilder` to use a stateful transactional retry policy.
-   * This method allows for customization of the retry behavior by supplying a transformation
-   * from one state transition to another in the context of a `StateT` monad.
-   *
-   * For a simpler version that doesn't have access to the [[LocalCache.InstanceState]], see [[withTransactionalRetryPolicy]]
-   * @param trp A transformation function that maps one stateful computation to another
-   *            within the `StateT` monad. This allows you to specify how state transitions
-   *            and retries should be handled in a transactional manner.
-   * @return A new instance of `LocalCacheBuilder` configured with the specified
-   *         stateful transactional retry policy.
-   * @see [[withTransactionalRetryPolicy]]
-   */
-  def withStatefulTransactionalRetryPolicy(trp: StateT[F, InstanceState[K, V], *] ~> StateT[F, InstanceState[K, V], *]): LocalCacheBuilder[F, K, V] =
-    new LocalCacheBuilder(explodeWhen, sleepAfterWhen, verboseMode, trp, redactionStrategy)
-
-  /**
    * Configures the `LocalCacheBuilder` to use a transactional retry policy.
    * This policy applies a transformation function to the underlying effectual computations
    * used within the cache's operations, enabling customization of behavior during retries.
-   *
-   * Retry policies set with this method won't have access to the cache state. For a more
-   * advanced version, see [[withStatefulTransactionalRetryPolicy]].
    *
    * @param fk A natural transformation from `F` to `F` that defines how computations within
    *           the effectful context should be transformed. This can be used to modify or
    *           extend the behavior of cache operations during transactional retries.
    * @param F  An implicit instance of the `Monad` typeclass for the effect type `F`.
    * @return A new instance of `LocalCacheBuilder` configured with the specified transactional retry policy.
-   * @see [[withStatefulTransactionalRetryPolicy]]
    */
   def withTransactionalRetryPolicy(fk: F ~> F)
                                   (implicit F: Monad[F]): LocalCacheBuilder[F, K, V] = {
@@ -601,8 +579,6 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
    * @param KTV An implicit instance of `ToAnyValue[K]`, rendering cache keys of type `K` in spans.
    * @param VEq An implicit instance of `Eq[V]`, supplying equality comparison for cache values of type `V`.
    * @param VTV An implicit instance of `ToAnyValue[V]`, rendering cache values of type `V` in spans.
-   * @param Mk  An implicit instance of `Ref.Make`, which facilitates the creation of `Ref` for state management
-   *            in the context of `StateT` monad.
    * @return A `Resource[F, LocalCachePool[F, K, V]]`, which represents the initialized local cache pool
    *         with its associated configurations and ready for use.
    */
@@ -615,7 +591,6 @@ class LocalCacheBuilder[F[_], K, V] private(explodeWhen: PartialFunction[CacheOp
             O: Ordering[K],
             KTV: ToAnyValue[K],
             VEq: Eq[V],
-            VTV: ToAnyValue[V],
-            Mk: Ref.Make[StateT[F, InstanceState[K, V], *]]): Resource[F, LocalCachePool[F, K, V]] =
+            VTV: ToAnyValue[V]): Resource[F, LocalCachePool[F, K, V]] =
     LocalCache(explodeWhen, sleepAfterWhen, verboseMode, transactionalRetryPolicy, redactionStrategy)
 }
