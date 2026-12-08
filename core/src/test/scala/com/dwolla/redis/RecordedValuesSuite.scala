@@ -1,9 +1,12 @@
 package com.dwolla.redis
 
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.Prop.forAll
 import org.typelevel.otel4s.AnyValue
 
-class RecordedValuesSuite extends FunSuite {
+class RecordedValuesSuite extends ScalaCheckSuite {
+  override protected def scalaCheckInitialSeed: String = CompareAndSetSuite.FixedSeed.toBase64
+
   private val optIn = new RecordedValues[String, String](RedactionStrategy.OptIn)
   private val all = new RecordedValues[String, String](RedactionStrategy.All)
 
@@ -15,6 +18,13 @@ class RecordedValuesSuite extends FunSuite {
   test("under All, every value is recorded as ? and keys are unaffected") {
     assertEquals(all.key("k"), AnyValue.string("k"))
     assertEquals(all.value("v"), AnyValue.string("?"))
+  }
+
+  property("under All, any value is recorded as ? and any key is unaffected") {
+    forAll { (key: String, value: String) =>
+      assertEquals(all.key(key), AnyValue.string(key))
+      assertEquals(all.value(value), AnyValue.string("?"))
+    }
   }
 
   test("text renders a string leaf raw and other leaves with their value's toString") {

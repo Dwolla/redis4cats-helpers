@@ -2,9 +2,19 @@ package com.dwolla.redis
 
 import cats.syntax.all.*
 import com.dwolla.redis.RedisCache.UpdateOrDeleteExistingRedisValueException
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
 
-class MismatchExceptionSuite extends FunSuite {
+class MismatchExceptionSuite extends ScalaCheckSuite {
+  override protected def scalaCheckInitialSeed: String = CompareAndSetSuite.FixedSeed.toBase64
+
+  /** Values that cannot collide with the report's own wording, so their absence from it is meaningful. */
+  private val secretValue: Gen[String] = Gen.alphaNumStr.map("secret-" + _)
+
+  /** Two to five lines, any of which may be empty. */
+  private val multiLineValue: Gen[String] = Gen.choose(2, 5).flatMap(Gen.listOfN(_, Gen.alphaNumStr)).map(_.mkString("\n"))
+
   private val optIn = new RecordedValues[String, String](RedactionStrategy.OptIn)
   private val all = new RecordedValues[String, String](RedactionStrategy.All)
 
@@ -40,6 +50,22 @@ class MismatchExceptionSuite extends FunSuite {
     assert(message.contains("🔥   Expected: ?\n"), clue(message))
     assert(message.contains("🔥      Found: ?\n"), clue(message))
     assert(!message.contains("secret"), clue(message))
+  }
+
+  property("under All, no value appears in the message, whatever the values are") {
+    forAll(secretValue, secretValue) { (expected, found) =>
+      val message = mismatch(all, expected, found.some).getMessage
+      assert(!message.contains(expected), clue(message))
+      assert(!message.contains(found), clue(message))
+    }
+  }
+
+  property("every line of the report starts with the flame, for any multi-line value") {
+    forAll(multiLineValue, multiLineValue) { (expected, found) =>
+      val message = mismatch(optIn, expected, found.some).getMessage
+      val reportLines = message.linesIterator.takeWhile(!_.startsWith(className)).toList.dropRight(1)
+      assert(reportLines.forall(_.startsWith("🔥")), clue(reportLines))
+    }
   }
 
   test("a multi-line value keeps every line prefixed") {
