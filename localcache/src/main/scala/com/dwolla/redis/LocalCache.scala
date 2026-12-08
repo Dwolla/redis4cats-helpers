@@ -326,9 +326,9 @@ object LocalCache {
           }
       }
 
-  def getFromCacheWithTtl[K, V](cache: Map[K, (V, Option[Instant])],
-                                now: Instant,
-                                key: K): CacheGet[V] =
+  private[redis] def getFromCacheWithTtl[K, V](cache: Map[K, (V, Option[Instant])],
+                                               now: Instant,
+                                               key: K): CacheGet[V] =
     cache.get(key) match {
       case Some((v, ttl)) if ttl.exists(now < _) =>
         CacheGet.hit(v, ttl)
@@ -363,11 +363,11 @@ class TransactionalRetryPolicy[F[_]: MonadThrow : Sleep] extends (F ~> F) {
 /**
  * An algebraic data type representing the potential results from a cache GET operation.
  */
-sealed trait CacheGet[+V] {
+private[redis] sealed trait CacheGet[+V] {
   def isDefined: Boolean
   def isEmpty: Boolean
 }
-object CacheGet {
+private[redis] object CacheGet {
   def hit[V](v: V, ttl: Option[Instant]): CacheGet[V] = Hit(v, ttl)
   def miss: CacheGet[Nothing] = Miss
   def expired[V](v: V, ttl: Instant): CacheGet[V] = Expired(v, ttl)
