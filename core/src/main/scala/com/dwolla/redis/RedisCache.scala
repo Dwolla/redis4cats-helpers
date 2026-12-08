@@ -289,12 +289,12 @@ object RedisCache extends RedisCachePlatform {
    * as the cache records them in its spans, so a [[RedactionStrategy]] that
    * hides values from spans hides them here too.
    *
-   * @param operation the compare-and-set that was rejected, `updateExisting` or `deleteExisting`
+   * @param operation the compare-and-set that was rejected
    * @param key       the key that was watched
    * @param expected  the value the caller expected the key to hold
    * @param obtained  the value the key held instead, or `None` when it was missing or expired
    */
-  final class UpdateOrDeleteExistingRedisValueException[K, V] private[redis] (val operation: String,
+  final class UpdateOrDeleteExistingRedisValueException[K, V] private[redis] (val operation: CompareAndSetOperation,
                                                                               val key: K,
                                                                               val expected: V,
                                                                               val obtained: Option[V],
@@ -306,8 +306,8 @@ object RedisCache extends RedisCachePlatform {
     private val Flame = "🔥"
     private val LabelWidth = 12
 
-    def apply[K, V](operation: String, key: K, expected: V, obtained: Option[V], values: RecordedValues[K, V]): UpdateOrDeleteExistingRedisValueException[K, V] = {
-      val problem = s"$operation found a different value than expected"
+    def apply[K, V](operation: CompareAndSetOperation, key: K, expected: V, obtained: Option[V], values: RecordedValues[K, V]): UpdateOrDeleteExistingRedisValueException[K, V] = {
+      val problem = s"${operation.name} found a different value than expected"
 
       def field(label: String, rendered: String): List[String] = {
         val lines = rendered.split("\r?\n", -1).toList

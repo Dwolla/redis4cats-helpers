@@ -35,10 +35,10 @@ private[redis] object CompareAndSetOutcome {
 
 /** Told how each attempt of a compare-and-set ended, including the ones its retry policy retries. */
 private[redis] trait CompareAndSetObserver[F[_]] { outer =>
-  def attempted(operation: String, outcome: CompareAndSetOutcome): F[Unit]
+  def attempted(operation: CompareAndSetOperation, outcome: CompareAndSetOutcome): F[Unit]
 
   def mapK[G[_]](fk: F ~> G): CompareAndSetObserver[G] = new CompareAndSetObserver[G] {
-    override def attempted(operation: String, outcome: CompareAndSetOutcome): G[Unit] =
+    override def attempted(operation: CompareAndSetOperation, outcome: CompareAndSetOutcome): G[Unit] =
       fk(outer.attempted(operation, outcome))
   }
 }
@@ -57,9 +57,9 @@ private[redis] final class RedisCacheInstrumentation[F[_] : MonadCancelThrow : C
 
   /** Adds an event to the span, and a count to the attempts counter, for each compare-and-set attempt. */
   val compareAndSetObserver: CompareAndSetObserver[F] = new CompareAndSetObserver[F] {
-    override def attempted(operation: String, outcome: CompareAndSetOutcome): F[Unit] =
+    override def attempted(operation: CompareAndSetOperation, outcome: CompareAndSetOutcome): F[Unit] =
       tracer.currentSpanOrNoop.flatMap(_.addEvent(CompareAndSetAttemptEvent, CompareAndSetOutcomeAttribute(outcome.name))) >>
-        compareAndSetAttempts.add(1L, DbAttributes.DbOperationName(operation), CompareAndSetOutcomeAttribute(outcome.name))
+        compareAndSetAttempts.add(1L, DbAttributes.DbOperationName(operation.name), CompareAndSetOutcomeAttribute(outcome.name))
   }
 
   /**
@@ -91,7 +91,7 @@ private[redis] final class RedisCacheInstrumentation[F[_] : MonadCancelThrow : C
 
       override def updateExisting(key: K, existing: V)
                                  (newValue: V, expiresIn: FiniteDuration): F[Unit] =
-        span("updateExisting",
+        span(CompareAndSetOperation.updateExisting.name,
           KeyAttribute(values.key(key)),
           ExpectedValueAttribute(values.value(existing)),
           NewValueAttribute(values.value(newValue)),
@@ -101,7 +101,7 @@ private[redis] final class RedisCacheInstrumentation[F[_] : MonadCancelThrow : C
         }
 
       override def deleteExisting(key: K, existing: V): F[Unit] =
-        span("deleteExisting", KeyAttribute(values.key(key)), ExpectedValueAttribute(values.value(existing))) { _ =>
+        span(CompareAndSetOperation.deleteExisting.name, KeyAttribute(values.key(key)), ExpectedValueAttribute(values.value(existing))) { _ =>
           cache.deleteExisting(key, existing)
         }
     }

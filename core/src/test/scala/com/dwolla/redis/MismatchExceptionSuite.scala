@@ -11,7 +11,7 @@ class MismatchExceptionSuite extends FunSuite {
   private val className = "com.dwolla.redis.RedisCache$UpdateOrDeleteExistingRedisValueException"
 
   private def mismatch(values: RecordedValues[String, String], expected: String, found: Option[String]) =
-    UpdateOrDeleteExistingRedisValueException("updateExisting", "k", expected, found, values)
+    UpdateOrDeleteExistingRedisValueException(CompareAndSetOperation.updateExisting, "k", expected, found, values)
 
   test("the message matches the report for a mismatched updateExisting") {
     assertEquals(
@@ -59,7 +59,7 @@ class MismatchExceptionSuite extends FunSuite {
 
   test("the exception keeps its typed fields") {
     val exception = mismatch(all, "a", "b".some)
-    assertEquals(exception.operation, "updateExisting")
+    assertEquals(exception.operation, CompareAndSetOperation.updateExisting)
     assertEquals(exception.key, "k")
     assertEquals(exception.expected, "a")
     assertEquals(exception.obtained, "b".some)

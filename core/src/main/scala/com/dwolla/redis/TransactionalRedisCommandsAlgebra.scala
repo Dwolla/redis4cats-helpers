@@ -32,7 +32,7 @@ private[redis] object TransactionalRedisCommandsAlgebra {
                                                                                      compareAndSetObserver: CompareAndSetObserver[F],
                                                                                      values: RecordedValues[K, V],
                                                                                     ) extends TransactionalRedisCommandsAlgebra[F, K, V] {
-    private def executeIfValueIsUnchanged(operation: String, key: K, existing: V)
+    private def executeIfValueIsUnchanged(operation: CompareAndSetOperation, key: K, existing: V)
                                          (operations: List[F[Unit]]): F[Unit] = transactionalRetryPolicy {
       // UNWATCH runs inline on both the success and failure paths rather than as a
       // bracket release: a finalizer's effects are discarded by stateful F (such as
@@ -60,10 +60,10 @@ private[redis] object TransactionalRedisCommandsAlgebra {
       val setArgs = SetArgs(SetArg.Ttl.Px(expiresIn))
       // Redis rejects SET ... PX 0 when EXEC runs it, and redis4cats does not report that, so validate before WATCH
       new IllegalArgumentException(s"expiresIn must be at least 1 millisecond, but was $expiresIn").raiseError[F, Unit].whenA(expiresIn < 1.millisecond) >>
-        executeIfValueIsUnchanged("updateExisting", key, existing)(List(coreCommands.set(key, newValue, setArgs).void))
+        executeIfValueIsUnchanged(CompareAndSetOperation.updateExisting, key, existing)(List(coreCommands.set(key, newValue, setArgs).void))
     }
 
     def deleteExisting(key: K, existing: V): F[Unit] =
-      executeIfValueIsUnchanged("deleteExisting", key, existing)(List(coreCommands.del(key).void))
+      executeIfValueIsUnchanged(CompareAndSetOperation.deleteExisting, key, existing)(List(coreCommands.del(key).void))
   }
 }

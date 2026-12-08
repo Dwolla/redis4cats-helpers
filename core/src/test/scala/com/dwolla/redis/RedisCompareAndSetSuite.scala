@@ -62,7 +62,7 @@ class RedisCompareAndSetSuite extends CompareAndSetSuite {
         } yield {
           val winner = assertExactlyOneWinner(round, results)
           val losersErrors = results.collect { case (_, Left(e)) => e }
-          losersErrors.foreach(e => CompareAndSetSuite.assertRejected(Left(e), "updateExisting", ContendedKey, "original", s"contender-$winner".some))
+          losersErrors.foreach(e => CompareAndSetSuite.assertRejected(Left(e), CompareAndSetOperation.updateExisting, ContendedKey, "original", s"contender-$winner".some))
         }
       }
     }

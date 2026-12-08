@@ -83,6 +83,33 @@ class RedisCacheTracingSuite extends CatsEffectSuite with ScalaCheckEffectSuite 
     }
   }
 
+  test("a rejected compare-and-set names its operation as its span does") {
+    val key = "rejection-names-its-span"
+    for {
+      _ <- flushAll
+      rejections <- Ref.of[IO, List[Throwable]](Nil)
+      spans <- spansFrom { implicit tracerProvider =>
+        stringCache(RedactionStrategy.OptIn).flatMap { cache =>
+          List(
+            cache.updateExisting(key, "missing")("new", 1.minute),
+            cache.deleteExisting(key, "missing"),
+          ).traverse_(_.attempt.flatMap(_.swap.toOption.traverse_(e => rejections.update(_ :+ e))))
+        }
+      }
+      exceptions <- rejections.get
+    } yield {
+      val operations = exceptions.map {
+        case e: RedisCache.UpdateOrDeleteExistingRedisValueException[?, ?] => e.operation
+        case other => fail(s"expected a rejection, got $other")
+      }
+      assertEquals(operations, List(CompareAndSetOperation.updateExisting, CompareAndSetOperation.deleteExisting))
+      assertEquals(
+        spans.map(span => (span.getName, attributesOf(span).get(DbAttributes.DbOperationName).map(_.value))),
+        operations.map(operation => (operation.name, operation.name.some)),
+      )
+    }
+  }
+
   test("set and updateExisting record values through ToAnyValue under OptIn") {
     val key = "values-through-ToAnyValue"
     val codec = Codecs.derive(RedisCodec.Utf8, SplitEpi[String, PrefixedValue](PrefixedValue(_), _.raw))
