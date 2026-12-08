@@ -10,6 +10,8 @@ libraryDependencies += "com.dwolla" %% "redis4cats-transactional-updates" % "0.1
 libraryDependencies += "com.dwolla" %% "redis4cats-localcache" % "0.1.0" % Test
 ```
 
+Depend on the same version of both artifacts. `redis4cats-localcache` calls `private[redis]` internals of `redis4cats-transactional-updates`, which may change between releases, so a mismatched pair can fail at runtime with a `NoSuchMethodError`.
+
 ## `RedisCache`
 
 ```scala
