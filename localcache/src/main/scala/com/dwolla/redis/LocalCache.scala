@@ -76,7 +76,7 @@ private class ApplyCacheOperationModifications[F[_] : Temporal, K, V](explodeWhe
 }
 
 /**
- * Transforms `StateT[F, Map[K, (V, Option[Instant])], A]` to `F[A]` by using the
+ * Transforms `StateT[F, CacheState[K, V], A]` to `F[A]` by using the
  * `evalModify` method of the given [[AtomicCell]]. This materializes the state
  * transition represented by the input using the [[AtomicCell]] for concurrent access.
  */
@@ -110,7 +110,28 @@ private class UnfocusCacheStateToInstanceState[F[_] : Functor, K, V] extends (St
 
 object LocalCache {
   type Watches[K, V] = SortedMap[K, V]
-  type CacheState[K, V] = Map[K, (V, Option[Instant])]
+  type CacheState[K, V] = Map[K, CachedEntry[V]]
+
+  /**
+   * A value held by the cache, and when it expires.
+   *
+   * @param value     the cached value
+   * @param expiresAt when the value expires, or `None` if it never does
+   */
+  final class CachedEntry[V] private(val value: V, val expiresAt: Option[Instant]) {
+    override def equals(other: Any): Boolean = other match {
+      case that: CachedEntry[?] => value == that.value && expiresAt == that.expiresAt
+      case _ => false
+    }
+
+    override def hashCode: Int = (value, expiresAt).hashCode
+
+    override def toString: String = s"CachedEntry($value, $expiresAt)"
+  }
+
+  object CachedEntry {
+    def apply[V](value: V, expiresAt: Option[Instant]): CachedEntry[V] = new CachedEntry(value, expiresAt)
+  }
 
   /**
    * Represents the state of a [[LocalCache]] instance, encapsulating the cache state
@@ -207,14 +228,14 @@ object LocalCache {
             setArgs match {
               case SetArgs(Some(SetArg.Existence.Nx), ttl) =>
                 if (getFromCacheWithTtl(cache, now, key).isDefined) cache -> false
-                else cache.updated(key, value -> ttlToInstant(now, ttl)) -> true
+                else cache.updated(key, CachedEntry(value, ttlToInstant(now, ttl))) -> true
 
               case SetArgs(Some(SetArg.Existence.Xx), ttl) =>
                 if (getFromCacheWithTtl(cache, now, key).isEmpty) cache -> false
-                else cache.updated(key, value -> ttlToInstant(now, ttl)) -> true
+                else cache.updated(key, CachedEntry(value, ttlToInstant(now, ttl))) -> true
 
               case SetArgs(None, ttl) =>
-                cache.updated(key, value -> ttlToInstant(now, ttl)) -> true
+                cache.updated(key, CachedEntry(value, ttlToInstant(now, ttl))) -> true
             }
           }.guaranteeCase {
             case Outcome.Succeeded(fa) =>
@@ -273,7 +294,7 @@ object LocalCache {
     transactionalRetryPolicy: StateT[F, InstanceState[K, V], *] ~> StateT[F, InstanceState[K, V], *],
     redactionStrategy: RedactionStrategy,
    ): Resource[F, LocalCachePool[F, K, V]] =
-    (AtomicCell[F].of(Map.empty[K, (V, Option[Instant])]), RedisCacheInstrumentation[F, K, V](redactionStrategy))
+    (AtomicCell[F].of(Map.empty[K, CachedEntry[V]]), RedisCacheInstrumentation[F, K, V](redactionStrategy))
       .tupled
       .toResource
       .flatMap { case (cacheStateCell, instrumentation) =>
@@ -326,18 +347,15 @@ object LocalCache {
           }
       }
 
-  private[redis] def getFromCacheWithTtl[K, V](cache: Map[K, (V, Option[Instant])],
+  private[redis] def getFromCacheWithTtl[K, V](cache: CacheState[K, V],
                                                now: Instant,
                                                key: K): CacheGet[V] =
     cache.get(key) match {
-      case Some((v, ttl)) if ttl.exists(now < _) =>
-        CacheGet.hit(v, ttl)
-
-      case Some((v, None)) =>
-        CacheGet.hit(v, None)
-
-      case Some((v, Some(ttl))) =>
-        CacheGet.expired(v, ttl)
+      case Some(entry) =>
+        entry.expiresAt match {
+          case Some(expiresAt) if !(now < expiresAt) => CacheGet.expired(entry.value, expiresAt)
+          case expiresAt => CacheGet.hit(entry.value, expiresAt)
+        }
 
       case None =>
         CacheGet.miss
@@ -421,7 +439,7 @@ private[redis] class LocalRedisTransactions[F[_] : MonadCancelThrow : Ref.Make :
           .inspectF[F, InstanceState[K, V], Unit] { instanceState =>
             TransactionDiscarded.raiseError.unlessA {
               instanceState.watches.forall { case (k, v) =>
-                instanceState.cacheState.get(k).exists(_._1 === v)
+                instanceState.cacheState.get(k).exists(_.value === v)
               }
             }
           }

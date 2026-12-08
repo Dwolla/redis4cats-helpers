@@ -22,7 +22,7 @@ class LocalCacheCompareAndSetSuite extends CompareAndSetSuite {
         override def remainingTtl(key: String): IO[Option[FiniteDuration]] =
           (localCachePool.cacheState, IO.realTimeInstant).mapN { (state, now) =>
             state.get(key)
-              .flatMap { case (_, expiresAt) => expiresAt }
+              .flatMap(_.expiresAt)
               .map(expiresAt => (expiresAt.toEpochMilli - now.toEpochMilli).millis)
               .filter(_ > Duration.Zero)
           }
