@@ -21,9 +21,9 @@ private[redis] trait RedisCore[F[_], K, V] { outer =>
 
 private[redis] object RedisCore {
   def apply[F[_], K, V](instance: Getter[F, K, V] & Setter[F, K, V] & KeyCommands[F, K]): RedisCore[F, K, V] =
-    new DelegatingRedisCacheImpl(instance)
+    new RedisCommandsCore(instance)
 
-  private class DelegatingRedisCacheImpl[F[_], K, V](instance: Getter[F, K, V] & Setter[F, K, V] & KeyCommands[F, K]) extends RedisCore[F, K, V] {
+  private class RedisCommandsCore[F[_], K, V](instance: Getter[F, K, V] & Setter[F, K, V] & KeyCommands[F, K]) extends RedisCore[F, K, V] {
     override def get(key: K): F[Option[V]] = instance.get(key)
 
     override def set(key: K, value: V, setArgs: SetArgs): F[Boolean] = instance.set(key, value, setArgs)
