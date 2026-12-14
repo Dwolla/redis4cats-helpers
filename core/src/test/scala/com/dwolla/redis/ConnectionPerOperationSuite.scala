@@ -6,9 +6,11 @@ import cats.effect.*
 import cats.effect.std.Random
 import cats.syntax.all.*
 import dev.profunktor.redis4cats.Redis
+import dev.profunktor.redis4cats.algebra.{HighLevelTx, Watcher}
 import dev.profunktor.redis4cats.data.RedisCodec
 import dev.profunktor.redis4cats.effect.Log.NoOp.*
 import dev.profunktor.redis4cats.effects.SetArgs
+import dev.profunktor.redis4cats.tx.TxStore
 import munit.{AnyFixture, CatsEffectSuite}
 import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
@@ -96,6 +98,41 @@ class ConnectionPerOperationSuite extends CatsEffectSuite {
           _ <- cache.set("rejected-key", "changed by another writer", SetArgs(None, None))
           next <- cache.updateExisting("other-key", "original")("updated", 1.minute).attempt
           stored <- cache.get("other-key")
+        } yield {
+          assertEquals(next, Right(()))
+          assertEquals(stored, "updated".some)
+        }
+      }
+  }
+
+  test("a WATCH that Redis applies but the client reports as failed is released, so a later compare-and-set on another key succeeds") {
+    IO(redisClient()).toResource
+      .flatMap(Redis[IO].fromClient(_, RedisCodec.Utf8))
+      .use { connection =>
+        // Redis applies the WATCH, but its reply never arrives, as when a client-side timeout fires
+        val watchReplyLost: HighLevelTx[IO] & Watcher[IO, String] = new HighLevelTx[IO] with Watcher[IO, String] {
+          override def watch(keys: String*): IO[Unit] =
+            connection.watch(keys*) >> IO.raiseError(new TimeoutException("the WATCH reply did not arrive"))
+          override def unwatch: IO[Unit] = connection.unwatch
+          override def transact[A](fs: TxStore[IO, String, A] => List[IO[Unit]]): IO[Map[String, A]] = connection.transact(fs)
+          override def transact_(fs: List[IO[Unit]]): IO[Unit] = connection.transact_(fs)
+        }
+        val core = RedisCore(connection)
+        val values = new RecordedValues[String, String](RedactionStrategy.OptIn)
+        val ignoresOutcomes: CompareAndSetObserver[IO] = (_, _) => IO.unit
+        val failedWatch = TransactionalRedisCommandsAlgebra(core, watchReplyLost, FunctionK.id[IO], ignoresOutcomes, values)
+        val healthy = TransactionalRedisCommandsAlgebra(core, connection, FunctionK.id[IO], ignoresOutcomes, values)
+
+        // A plain SET of the watched key between the two compare-and-sets makes a WATCH
+        // left behind by the failed one abort the next EXEC with TransactionDiscarded.
+        for {
+          _ <- core.set("watch-reply-lost-key", "original", SetArgs(None, None))
+          _ <- core.set("other-key-on-same-connection", "original", SetArgs(None, None))
+          failed <- failedWatch.updateExisting("watch-reply-lost-key", "original")("updated", 1.minute).attempt
+          _ = assert(failed.left.exists(_.isInstanceOf[TimeoutException]), clue(failed))
+          _ <- core.set("watch-reply-lost-key", "changed by another writer", SetArgs(None, None))
+          next <- healthy.updateExisting("other-key-on-same-connection", "original")("updated", 1.minute).attempt
+          stored <- core.get("other-key-on-same-connection")
         } yield {
           assertEquals(next, Right(()))
           assertEquals(stored, "updated".some)

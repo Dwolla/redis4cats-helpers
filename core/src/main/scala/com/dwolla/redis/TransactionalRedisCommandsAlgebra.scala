@@ -38,9 +38,12 @@ private[redis] object TransactionalRedisCommandsAlgebra {
       // bracket release: a finalizer's effects are discarded by stateful F (such as
       // StateT, where the watch lives in the state). Only cancellation, which yields no
       // state to preserve, relies on a finalizer.
+      // WATCH itself is inside ReleaseAfter because Redis may have applied a WATCH whose
+      // reply the client never received (a client-side timeout, say); without UNWATCH a
+      // pooled connection would carry that watch into another caller's transaction.
       MonadCancel[F].uncancelable { poll =>
-        txCommands.watch(key) >>
-          ReleaseAfter {
+        ReleaseAfter {
+          txCommands.watch(key) >>
             poll {
               for {
                 currentValue <- coreCommands.get(key)
@@ -48,7 +51,7 @@ private[redis] object TransactionalRedisCommandsAlgebra {
                 _ <- txCommands.transact_(operations)
               } yield ()
             }.onCancel(txCommands.unwatch)
-          }(txCommands.unwatch)
+        }(txCommands.unwatch)
       }
         .attempt
         .flatTap(attempt => compareAndSetObserver.attempted(operation, CompareAndSetOutcome.of(attempt)))
