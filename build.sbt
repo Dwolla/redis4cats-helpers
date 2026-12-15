@@ -39,7 +39,7 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
         "org.typelevel" %% "otel4s-semconv" % "1.2.0",
         "com.dwolla" %% "otel4s-tagless" % "0.2.8",
         "io.circe" %% "circe-core" % "0.14.16",
-        "org.typelevel" %% "cats-tagless-core" % "0.16.5",
+        "org.typelevel" %% "cats-tagless-core" % "0.16.6",
         "org.typelevel" %% "scalac-compat-annotation" % "0.1.4",
         "org.typelevel" %% "munit-cats-effect" % "2.2.1" % Test,
         "org.typelevel" %% "cats-effect-testkit" % "3.7.1" % Test,
@@ -52,7 +52,7 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
         "org.typelevel" %% "otel4s-oteljava-common" % "1.2.0" % Test,
         "org.slf4j" % "slf4j-simple" % "1.7.36" % Test,
       ) ++ Seq(
-        "org.typelevel" %% "cats-tagless-macros" % "0.16.5",
+        "org.typelevel" %% "cats-tagless-macros" % "0.16.6",
       ).filter(_ => scalaVersion.value.startsWith("2"))
     },
     scalacOptions ++= Seq(
