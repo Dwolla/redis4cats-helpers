@@ -37,7 +37,7 @@ lazy val `redis4cats-transactional-updates` = project.in(file("core"))
         "org.typelevel" %% "otel4s-core-trace" % "1.2.0",
         "org.typelevel" %% "otel4s-core-metrics" % "1.2.0",
         "org.typelevel" %% "otel4s-semconv" % "1.2.0",
-        "com.dwolla" %% "otel4s-tagless" % "0.2.8",
+        "com.dwolla" %% "otel4s-tagless" % "0.2.9",
         "io.circe" %% "circe-core" % "0.14.16",
         "org.typelevel" %% "cats-tagless-core" % "0.16.5",
         "org.typelevel" %% "scalac-compat-annotation" % "0.1.4",
